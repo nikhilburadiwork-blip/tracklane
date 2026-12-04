@@ -16,6 +16,9 @@ const S = {
   db: null,
   view: load('tl-view', 'list'),
   theme: load('tl-theme', 'system'),
+  groupBy: load('tl-group', 'status'),
+  rail: load('tl-rail', '0') === '1',
+  health: null,
   filters: emptyFilters(),
   collapsed: {},
   ctx: { base: () => true, defaults: {} },
@@ -88,6 +91,10 @@ const I = {
   edit: svg('<path d="M10.5 3l2.5 2.5L6 12.5H3.5V10z"/>'),
   tag: svg('<path d="M2.5 2.5h5l6 6-5 5-6-6z"/><circle cx="5.3" cy="5.3" r=".8"/>', 14),
   cal: svg('<rect x="2.5" y="3.5" width="11" height="10" rx="1.5"/><path d="M2.5 6.5h11M5.5 2v3M10.5 2v3"/>', 14),
+  db: svg('<ellipse cx="8" cy="3.8" rx="5" ry="1.8"/><path d="M3 3.8v8.4c0 1 2.2 1.8 5 1.8s5-.8 5-1.8V3.8"/><path d="M3 8c0 1 2.2 1.8 5 1.8s5-.8 5-1.8"/>', 14),
+  rail: svg('<rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/>'),
+  group: svg('<path d="M2.5 4h11M4.5 8h9M6.5 12h7"/>', 14),
+  alert: svg('<circle cx="8" cy="8" r="6"/><path d="M8 4.8v3.6"/><circle cx="8" cy="11" r=".4" fill="currentColor"/>'),
 };
 const LOGO = `<svg viewBox="0 0 20 20" width="22" height="22"><rect width="20" height="20" rx="5" fill="var(--accent)"/><path d="M5 13.5l4-7M9 13.5l4-7M13 13.5l2-3.5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 
@@ -143,8 +150,15 @@ async function mutate(fn, okMsg) {
     return r ?? true;
   } catch (e) {
     toast('Error: ' + e.message, true);
+    refreshHealth();
     return null;
   }
+}
+/** Ask the server which database it is using; shown as a badge in the sidebar. */
+async function refreshHealth() {
+  const before = JSON.stringify(S.health);
+  try { S.health = await api.call('GET', '/api/health'); } catch (e) { S.health = { ok: false }; }
+  if (JSON.stringify(S.health) !== before && S.db) render();
 }
 /** Save without re-rendering (used while the user is typing). */
 async function saveQuiet(id, patch) {
@@ -188,6 +202,7 @@ function render() {
   const r = parseRoute();
   S.ctx = { base: () => true, defaults: {} };
   const main = page(r);
+  $('#app').className = S.rail ? 'rail' : '';
   $('#app').innerHTML = `<aside class="sidebar ${S.navOpen ? 'open' : ''}">${sidebar(r)}</aside><div class="scrim" data-act="close-nav"></div><main>${main}</main>`;
   const t = $('#f-title'); if (t) autosize(t);
   const d = $('#f-desc'); if (d) autosize(d);
@@ -216,13 +231,18 @@ const notFound = (msg) => `<div class="empty"><h3>${esc(msg)}</h3><p>It may have
 // ---------- sidebar ----------
 function sidebar(r) {
   const nav = (href, icon, label, active, count = '') =>
-    `<a class="nav ${active ? 'on' : ''}" href="${href}">${icon}<span class="nav-text">${label}</span>${count !== '' ? `<span class="nav-count">${count}</span>` : ''}</a>`;
+    `<a class="nav ${active ? 'on' : ''}" href="${href}" title="${label}">${icon}<span class="nav-text">${label}</span>${count !== '' ? `<span class="nav-count">${count}</span>` : ''}</a>`;
   const myOpen = S.db.issues.filter((i) => i.assigneeId === me() && isOpen(i)).length;
   const projects = S.db.projects.filter((p) => p.status !== 'completed');
+  const h = S.health;
+  const dbBadge = h?.ok
+    ? `<div class="db-badge" title="Connected to ${esc(h.engine)} ${esc(h.version)} — ${esc(h.server)} / ${esc(h.database)}">${I.db}<span class="nav-text">${esc(h.engine)} · ${esc(h.database)}</span><i class="db-dot ok"></i></div>`
+    : `<div class="db-badge bad" title="The database is not reachable">${I.alert}<span class="nav-text">Database offline</span><i class="db-dot"></i></div>`;
   return `
-    <div class="ws"><span class="ws-logo">${LOGO}</span><span class="ws-name">${esc(S.db.meta.workspace)}</span></div>
+    <div class="ws"><span class="ws-logo">${LOGO}</span><span class="ws-name">${esc(S.db.meta.workspace)}</span>
+      <button class="ib rail-toggle" data-act="toggle-rail" title="${S.rail ? 'Expand' : 'Collapse'} sidebar">${I.rail}</button></div>
     <div class="side-actions">
-      <button class="side-search" data-act="palette">${I.search}<span>Search</span><kbd>Ctrl K</kbd></button>
+      <button class="side-search" data-act="palette" title="Search (Ctrl+K)">${I.search}<span>Search</span><kbd>Ctrl K</kbd></button>
       <button class="ib new" data-act="new-issue" title="New issue (C)">${I.edit}</button>
     </div>
     <nav class="nav-group">
@@ -234,10 +254,11 @@ function sidebar(r) {
     <div class="nav-label">Active projects</div>
     <nav class="nav-group">
       ${projects.map((p) => nav('#/projects/' + p.id, `<span class="nav-dot" style="background:${esc(p.color)}"></span>`, esc(p.name), r.name === 'projects' && r.arg === p.id)).join('')}
-      <button class="nav" data-act="new-project">${I.plus}<span class="nav-text">New project</span></button>
+      <button class="nav" data-act="new-project" title="New project">${I.plus}<span class="nav-text">New project</span></button>
     </nav>
     <div class="side-foot">
       ${nav('#/settings', I.settings, 'Settings', r.name === 'settings')}
+      ${dbBadge}
       <div class="me-row">${avatar(me(), 'sm')}<span class="me-name">${esc(member(me())?.name || '')}</span>
         <button class="ib" data-act="cycle-theme" title="Theme: ${S.theme}">${themeIcon()}</button></div>
     </div>`;
@@ -318,23 +339,47 @@ function filterBar() {
     ${FILTERS.map((x) => { const n = f[x.key].length; return `<button class="chip ${n ? 'on' : ''}" data-act="filter" data-key="${x.key}">${x.label}${n ? ` <b>${n}</b>` : ''}${I.chev}</button>`; }).join('')}
     ${hasFilters() ? `<button class="chip ghost" data-act="clear-filters">Clear</button>` : ''}
     <span class="spacer"></span><span class="count" id="issue-count"></span>
+    ${S.view === 'list' ? `<button class="chip on" data-act="group-by" title="Group issues by">${I.group}${(GROUPINGS[S.groupBy] || GROUPINGS.status).label}${I.chev}</button>` : ''}
   </div>`;
 }
+
+// How the list view can be grouped. Each group knows how to match issues and what a new issue in it defaults to.
+const GROUPINGS = {
+  status: { label: 'Status', groups: () => STATUSES.map((s) => ({ key: s.id, name: s.name, icon: statusIcon(s.id), match: (i) => i.status === s.id, defaults: { status: s.id } })) },
+  priority: { label: 'Priority', groups: () => PRIORITIES.map((p) => ({ key: 'p' + p.id, name: p.name, icon: prioIcon(p.id), match: (i) => i.priority === p.id, defaults: { priority: p.id } })) },
+  assignee: {
+    label: 'Assignee', groups: () => [
+      ...S.db.members.map((m) => ({ key: m.id, name: m.name, icon: avatar(m.id, 'xs'), match: (i) => i.assigneeId === m.id, defaults: { assigneeId: m.id } })),
+      { key: 'none', name: 'Unassigned', icon: avatar(null, 'xs'), match: (i) => !member(i.assigneeId), defaults: { assigneeId: null } },
+    ],
+  },
+  project: {
+    label: 'Project', groups: () => [
+      ...S.db.projects.map((p) => ({ key: p.id, name: p.name, icon: dot(p.color), match: (i) => i.projectId === p.id, defaults: { projectId: p.id } })),
+      { key: 'none', name: 'No project', icon: I.projects, match: (i) => !byId('projects', i.projectId), defaults: { projectId: null } },
+    ],
+  },
+  none: { label: 'No grouping', groups: () => [{ key: 'all', name: 'All issues', icon: I.issues, match: () => true, defaults: {} }] },
+};
+const currentGroups = () => (GROUPINGS[S.groupBy] || GROUPINGS.status).groups();
 
 function issuesBody() {
   const list = filteredIssues();
   if (S.view === 'board') return boardHtml(list);
-  const groups = STATUSES.map((s) => ({ s, items: list.filter((i) => i.status === s.id) })).filter((g) => g.items.length);
+  const groups = currentGroups().map((g, ix) => ({ g, ix, items: list.filter(g.match) })).filter((x) => x.items.length);
   if (!groups.length) return emptyIssues();
-  return groups.map(({ s, items }) => `
+  return groups.map(({ g, ix, items }) => {
+    const ck = S.groupBy + ':' + g.key;
+    return `
     <div class="group">
-      <div class="group-head" data-act="toggle-group" data-status="${s.id}">
-        <span class="caret ${S.collapsed[s.id] ? 'closed' : ''}">${I.chev}</span>${statusIcon(s.id)}
-        <span>${s.name}</span><span class="cnt">${items.length}</span><span class="spacer"></span>
-        <button class="ib sm" data-act="new-issue" data-status="${s.id}" title="New ${s.name} issue">${I.plus}</button>
+      <div class="group-head" data-act="toggle-group" data-key="${esc(ck)}">
+        <span class="caret ${S.collapsed[ck] ? 'closed' : ''}">${I.chev}</span>${g.icon}
+        <span>${esc(g.name)}</span><span class="cnt">${items.length}</span><span class="spacer"></span>
+        <button class="ib sm" data-act="new-issue" data-group="${ix}" title="New issue in ${esc(g.name)}">${I.plus}</button>
       </div>
-      ${S.collapsed[s.id] ? '' : items.map((i) => issueRow(i)).join('')}
-    </div>`).join('');
+      ${S.collapsed[ck] ? '' : items.map((i) => issueRow(i)).join('')}
+    </div>`;
+  }).join('');
 }
 function emptyIssues() {
   return hasFilters()
@@ -391,11 +436,13 @@ function issuePage(key) {
           <div class="feed-item">${avatar(iss.creatorId, 'xs')}<span><b>${esc(member(iss.creatorId)?.name || 'Someone')}</b> created the issue</span><span class="when">${relTime(iss.createdAt)}</span></div>
           ${feed.map(feedItem).join('')}
         </div>
-        <div class="comment-box"><textarea id="f-comment" placeholder="Leave a comment…"></textarea>
-          <div class="comment-actions"><span class="hint" style="margin-right:auto">Ctrl+Enter to send</span><button class="btn primary sm" data-act="comment" data-id="${iss.id}">Comment</button></div></div>
+        <div class="composer">${avatar(me(), 'sm')}
+          <div class="comment-box"><textarea id="f-comment" placeholder="Leave a comment…"></textarea>
+            <div class="comment-actions"><span class="hint" style="margin-right:auto">Ctrl+Enter to send</span><button class="btn primary sm" data-act="comment" data-id="${iss.id}">Comment</button></div></div>
+        </div>
       </div>
     </article>
-    <aside class="issue-side">${propsPanel(iss)}</aside>
+    <aside class="issue-side"><div class="side-inner">${propsPanel(iss)}</div></aside>
   </div>`;
 }
 function activityText(c) {
@@ -615,7 +662,12 @@ function overviewPage() {
   const h = new Date().getHours();
   const greet = h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
   const first = (member(me())?.name || '').split(' ')[0];
-  const stat = (label, value, href, warn) => `<a class="stat" href="${href}"><div class="stat-label">${label}</div><div class="stat-value ${warn && value ? 'warn' : ''}">${value}</div></a>`;
+  const stat = (icon, label, value, sub, href, warn) =>
+    `<a class="stat" href="${href}"><div class="stat-label"><span class="stat-icon">${icon}</span>${label}</div>
+      <div class="stat-value ${warn && value ? 'warn' : ''}">${value}</div><div class="stat-sub">${sub}</div></a>`;
+  const byStatus = STATUSES.map((s) => ({ name: s.name, icon: statusIcon(s.id), n: all.filter((i) => i.status === s.id).length }));
+  const byPrio = PRIORITIES.map((p) => ({ name: p.name, icon: prioIcon(p.id), n: open.filter((i) => i.priority === p.id).length }));
+  const inProg = all.filter((i) => i.status === 'in_progress').length;
   const recentItem = (c) => {
     const i = byId('issues', c.issueId); if (!i) return '';
     const link = `<a href="#/issue/${issueKey(i)}"><b>${issueKey(i)}</b> ${esc(i.title)}</a>`;
@@ -629,20 +681,38 @@ function overviewPage() {
   </div></header>
   <div class="overview">
     <div class="stats">
-      ${stat('Open issues', open.length, '#/issues')}
-      ${stat('In progress', all.filter((i) => i.status === 'in_progress').length, '#/issues')}
-      ${stat('Completed this week', doneWeek, '#/issues')}
-      ${stat('Overdue', overdue, '#/issues', true)}
+      ${stat(I.issues, 'Open issues', open.length, `of ${all.length} total`, '#/issues')}
+      ${stat(statusIcon('in_progress'), 'In progress', inProg, 'being worked on now', '#/issues')}
+      ${stat(statusIcon('done'), 'Completed', doneWeek, 'in the last 7 days', '#/issues')}
+      ${stat(I.cal, 'Overdue', overdue, overdue ? 'past their due date' : 'nothing overdue', '#/issues', true)}
     </div>
     <div class="ov-grid">
       <section class="card"><div class="card-head"><h2>Assigned to you</h2><a class="link" href="#/my-issues">View all</a></div>
         ${mine.length ? `<div class="mini-list">${mine.map((i) => issueRow(i, true)).join('')}</div>` : `<div class="empty-sm">Nothing assigned to you. Nice.</div>`}</section>
       <section class="card"><div class="card-head"><h2>Projects</h2><a class="link" href="#/projects">View all</a></div>
         <div class="mini-proj">${S.db.projects.filter((p) => p.status !== 'completed').map((p) => { const st = projStats(p.id); return `<a href="#/projects/${p.id}"><span class="pname">${dot(p.color)}${esc(p.name)}</span><span class="progress"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.pct}%</span></a>`; }).join('') || `<div class="empty-sm">No active projects.</div>`}</div></section>
+      <section class="card span2"><div class="card-head"><h2>Breakdown</h2></div>
+        <div class="breakdown">
+          <div><h3 class="bl-title">All issues by status</h3>${barList(byStatus, all.length)}</div>
+          <div><h3 class="bl-title">Open issues by priority</h3>${barList(byPrio, open.length)}</div>
+        </div></section>
       <section class="card span2"><div class="card-head"><h2>Recent activity</h2></div>
         <div class="feed">${recent.map(recentItem).join('') || `<div class="empty-sm">No activity yet.</div>`}</div></section>
     </div>
   </div>`;
+}
+
+/** Single-series horizontal bar list: label + bar + value per row, with a hover tooltip on the whole row. */
+function barList(rows, total) {
+  const max = Math.max(1, ...rows.map((r) => r.n));
+  return `<div class="barlist" role="table">${rows.map((r) => {
+    const pct = total ? Math.round((r.n * 100) / total) : 0;
+    const tip = `${r.name}: ${r.n} issue${r.n === 1 ? '' : 's'} (${pct}%)`;
+    return `<div class="bl-row" role="row" data-tip="${esc(tip)}" aria-label="${esc(tip)}">
+      <span class="bl-label" role="cell">${r.icon}<span>${esc(r.name)}</span></span>
+      <span class="bl-track" role="cell"><i style="width:${r.n ? Math.max(2, (r.n * 100) / max) : 0}%"></i></span>
+      <span class="bl-val" role="cell">${r.n}</span></div>`;
+  }).join('')}</div>`;
 }
 
 // ---------- projects ----------
@@ -707,7 +777,11 @@ function settingsPage() {
       <div class="add-row"><input type="color" id="new-label-color" value="#8e6fd8" title="Label color"><input type="text" id="new-label" placeholder="Label name"><button class="btn" data-act="add-label">${I.plus} Add label</button></div></section>
     <section class="card"><h2>Appearance</h2><p>Choose how Tracklane looks on this device.</p>
       <div class="seg">${[['system', I.monitor, 'System'], ['light', I.sun, 'Light'], ['dark', I.moon, 'Dark']].map(([k, ic, n]) => `<button class="${S.theme === k ? 'on' : ''}" data-act="theme" data-theme="${k}">${ic}${n}</button>`).join('')}</div></section>
-    <section class="card"><h2>Data</h2><p>Everything is stored on this computer in <code>data/db.json</code>. Download a copy to back it up.</p>
+    <section class="card"><h2>Data</h2>
+      <p>${S.health?.ok
+        ? `Stored in <b>${esc(S.health.engine)}</b> on <code>${esc(S.health.server)}</code>, database <code>${esc(S.health.database)}</code> (version ${esc(S.health.version)}).`
+        : 'The database is not reachable right now.'}
+        Download a JSON copy any time as an extra backup.</p>
       <a class="btn" href="/api/state" download="tracklane-backup.json">Download backup</a></section>
   </div>`;
 }
@@ -715,13 +789,23 @@ function settingsPage() {
 // ---------- actions ----------
 const actions = {
   view: (t) => { S.view = t.dataset.view; store('tl-view', S.view); render(); },
-  'new-issue': (t) => openNewIssue(t.dataset.status ? { status: t.dataset.status } : {}),
+  'new-issue': (t) => {
+    if (t.dataset.status) return openNewIssue({ status: t.dataset.status });
+    if (t.dataset.group !== undefined) return openNewIssue({ ...currentGroups()[+t.dataset.group]?.defaults });
+    openNewIssue();
+  },
+  'group-by': (t) => openMenu(t, {
+    items: Object.entries(GROUPINGS).map(([k, g]) => ({ value: k, label: g.label })),
+    selected: [S.groupBy],
+    onPick: (v) => { S.groupBy = v; store('tl-group', v); refreshIssues(); },
+  }),
+  'toggle-rail': () => { S.rail = !S.rail; store('tl-rail', S.rail ? '1' : '0'); render(); },
   filter: (t) => {
     const F = FILTERS.find((x) => x.key === t.dataset.key);
     openMenu(t, { multi: true, items: F.items(), selected: S.filters[F.key], onPick: (v) => { S.filters[F.key] = v; refreshIssues(); } });
   },
   'clear-filters': () => { S.filters = emptyFilters(); refreshIssues(); },
-  'toggle-group': (t) => { S.collapsed[t.dataset.status] = !S.collapsed[t.dataset.status]; refreshIssues(false); },
+  'toggle-group': (t) => { S.collapsed[t.dataset.key] = !S.collapsed[t.dataset.key]; refreshIssues(false); },
   'close-modal': () => closeModal(),
   'create-issue': () => createIssue(),
   comment: async (t) => {
@@ -868,9 +952,12 @@ document.addEventListener('drop', (e) => {
   applyTheme();
   try { S.db = await api.state(); }
   catch (e) {
-    $('#app').innerHTML = `<div class="boot"><div><h2 style="font-family:var(--serif);font-weight:500">Can't reach the Tracklane server</h2><p class="muted">Start it by double-clicking <code>start.cmd</code>, then reload this page.</p></div></div>`;
+    $('#app').innerHTML = `<div class="boot"><div><h2 style="font-family:var(--serif);font-weight:500">Can't load Tracklane</h2>
+      <p class="muted">${esc(e.message)}</p>
+      <p class="muted">Make sure <code>start.cmd</code> is running and the SQL Server service is started, then reload this page.</p></div></div>`;
     return;
   }
   if (!location.hash) history.replaceState(null, '', '#/overview');
   render();
+  refreshHealth();
 })();

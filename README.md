@@ -3,7 +3,7 @@
 A local issue tracker. It follows Linear's workflow (issues, statuses, priorities,
 projects, a board view, a command palette, keyboard shortcuts) and uses a layout in
 the style of the Claude Console: warm neutral colors, a left sidebar and serif page titles.
-It runs entirely on your PC.
+It runs entirely on your PC and stores its data in **Microsoft SQL Server**.
 
 ## Start it
 
@@ -14,25 +14,89 @@ pwsh -File server.ps1
 ```
 
 Your browser opens at **http://localhost:3000**. Press `Ctrl+C` in the server window to stop.
-To use another port, run `pwsh -File server.ps1 -Port 4000`.
+
+| Option | Example |
+|---|---|
+| Another port | `pwsh -File server.ps1 -Port 4000` |
+| Another SQL Server instance | `pwsh -File server.ps1 -SqlServer ".\SQLEXPRESS"` |
+| Another database name | `pwsh -File server.ps1 -Database TracklaneTest` |
+| SQL login instead of Windows login | set `TRACKLANE_CONNECTION_STRING` (see below) |
 
 ## What you need
 
-| Requirement | Status |
+| Requirement | Notes |
 |---|---|
-| Windows 10/11 | ✅ |
-| PowerShell 7 (`pwsh`) | ✅ already installed (`winget install Microsoft.PowerShell` if missing) |
-| A modern browser (Edge/Chrome/Firefox) | ✅ |
-| Node.js, Python, databases, npm packages | ❌ **not needed** |
+| Windows 10/11 | |
+| PowerShell 7 (`pwsh`) | `winget install Microsoft.PowerShell` if missing. It includes the SQL Server driver. |
+| SQL Server 2016 or newer | Any edition, including the free **Express** or **Developer** editions. The service must be running. |
+| A Windows account with permission to create a database | Only needed the first time. After that, read/write on the `Tracklane` database is enough. |
+| A modern browser | |
+
+No Node.js, Python, npm packages or extra drivers are needed.
+
+## The database
+
+On first start the server:
+
+1. Connects with **Windows authentication**, so no password is stored anywhere.
+2. Creates the `Tracklane` database if it doesn't exist.
+3. Creates the tables if they don't exist.
+4. Loads data: if an old `data/db.json` exists it's imported (and renamed to `db.json.migrated`), otherwise `seed.json` is loaded.
+
+### Tables
+
+| Table | Holds |
+|---|---|
+| `Meta` | workspace name, issue prefix, current user, next issue number |
+| `Members` | people |
+| `Labels` | labels |
+| `Projects` | projects (`LeadId` → `Members`) |
+| `Issues` | issues (`AssigneeId`/`CreatorId` → `Members`, `ProjectId` → `Projects`) |
+| `IssueLabels` | many-to-many link between issues and labels |
+| `Comments` | comments and change history (`IssueId` → `Issues`, cascade delete) |
+
+The database enforces the rules itself:
+- **Foreign keys** stop an issue pointing at a member or project that doesn't exist.
+- **CHECK constraints** stop invalid statuses and priorities.
+- **Unique issue numbers.**
+- **Every write runs in a transaction,** so a failure never leaves half-saved data.
+
+You can open the data in SSMS or Azure Data Studio, or query it directly:
+
+```powershell
+sqlcmd -S localhost -E -d Tracklane -Q "SELECT Number, Title, Status FROM Issues ORDER BY Number"
+```
+
+### Using a SQL login
+
+Store the connection string in an environment variable, not in a file:
+
+```powershell
+$env:TRACKLANE_CONNECTION_STRING = "Server=localhost;Database=Tracklane;User Id=tracklane_app;Password=<your password>;TrustServerCertificate=True"
+```
+
+### Backups
+
+- **Settings → Download backup** saves a JSON copy of everything.
+- For a full database backup, run:
+
+  ```powershell
+  sqlcmd -S localhost -E -Q "BACKUP DATABASE Tracklane TO DISK='C:\Backups\Tracklane.bak'"
+  ```
+
+  The folder must exist and the SQL Server service account must be able to write to it.
+
+To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane"` and restart the server.
 
 ## Features
 
-- **Overview**: greeting, stats, your assigned issues, project progress, recent activity
-- **Issues**: list view grouped by status, or a **board** with drag and drop between columns
+- **Overview**: stat tiles, your assigned issues, project progress, a status/priority breakdown and recent activity
+- **Issues**: list view grouped by status, priority, assignee or project (or not grouped), or a **board** with drag and drop
 - **Filters**: search plus status, priority, assignee, label and project
-- **Issue page**: title and description that save as you type, properties panel, comments, change history
+- **Issue page**: title and description that save as you type, a properties panel that stays in view, comments and change history
 - **Projects**: status, lead, target date, color, progress bar
 - **Settings**: workspace name, issue ID prefix, members, labels, theme, backup download
+- **Collapsible sidebar** (icon-only mode) with a database connection badge
 - **Light, dark or system theme**, and a responsive layout for phones
 
 ### Keyboard shortcuts
@@ -45,26 +109,27 @@ To use another port, run `pwsh -File server.ps1 -Port 4000`.
 | `Ctrl+Enter` | Submit the new issue, comment or project form |
 | `Esc` | Close the menu or dialog |
 
-## Where data lives
+## Known limits and how to address them
 
-Everything is stored in `data/db.json`. Delete that file to reset to the sample data in `seed.json`.
-To back up, copy the file or use **Settings → Download backup**.
+| Limit | Effect | Fix |
+|---|---|---|
+| **SQL Server must be running** | If the service is stopped the app shows "Database offline" and can't save. | Set the SQL Server service to start automatically. The server reconnects on the next request once it's back. |
+| **One request at a time** | The PowerShell server handles requests one after another. That's fine for one person, but slow for a team. | Move the API to Node.js (Express or Fastify) or ASP.NET Core with a connection pool. The frontend doesn't need to change. |
+| **Whole workspace loaded at once** | `/api/state` sends every issue. That's fast for a few thousand issues, then gets slow. | Add paginated endpoints (`/api/issues?status=todo&page=2`) and load issue details on demand. |
+| **No login or permissions** | Anyone on this PC who opens the page can change anything. | Add sign-in (for example Windows auth or OAuth) and a per-user `currentUserId`, then role checks in the API. |
+| **Localhost only** | Other devices can't open it. | Run behind IIS or a reverse proxy with HTTPS, and add login first. |
+| **Last write wins** | If two tabs edit the same issue, the later save replaces the earlier one. | Compare `updatedAt` on save (optimistic concurrency) and warn on conflict. |
+| **Schema changes are manual** | Tables are only created, never altered. | Add versioned migration scripts (a `SchemaVersion` table, or a tool like DbUp or Flyway). |
+| **Backups aren't automatic** | A disk failure loses data. | Schedule `BACKUP DATABASE` with Task Scheduler or SQL Agent, and keep copies off this PC. |
 
 ## Project layout
 
 ```
-server.ps1        PowerShell HTTP server + JSON REST API
+server.ps1        PowerShell HTTP server + JSON REST API (SQL Server storage)
 start.cmd         double-click launcher
-seed.json         sample data used on first run
-data/db.json      your data (created automatically)
+seed.json         sample data loaded into an empty database
 public/
   index.html      app shell
   styles.css      design tokens + components (light/dark)
   app.js          the single-page app
 ```
-
-## Notes
-
-- The server only listens on `localhost`, so other devices can't reach it. Sharing it on your LAN
-  needs an admin URL reservation (`netsh http add urlacl`) and a firewall rule.
-- There is no login. It's built for one person or one trusted machine.

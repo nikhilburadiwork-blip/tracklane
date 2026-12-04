@@ -333,10 +333,65 @@ input[type=color] { width: 34px; height: 34px; padding: 2px; border: 1px solid v
 .toast.err { background: var(--danger); color: #fff; }
 .toast.out { opacity: 0; transition: opacity .3s; }
 
+/* ============ Enhancements ============ */
+/* Collapsible sidebar (icon rail) */
+#app { transition: grid-template-columns .18s ease; }
+.ws .rail-toggle { margin-left: auto; }
+@media (min-width: 861px) {
+#app.rail { grid-template-columns: 60px minmax(0, 1fr); }
+#app.rail .sidebar { padding: 12px 8px; align-items: center; }
+#app.rail .ws { flex-direction: column; gap: 10px; padding: 4px 0 12px; }
+#app.rail .ws .rail-toggle { margin-left: 0; }
+#app.rail .ws-name, #app.rail .nav-text, #app.rail .nav-count, #app.rail .nav-label,
+#app.rail .side-search span, #app.rail .side-search kbd, #app.rail .me-name, #app.rail .db-dot { display: none; }
+#app.rail .side-actions { flex-direction: column; }
+#app.rail .side-search { width: 32px; padding: 0; justify-content: center; flex: none; }
+#app.rail .nav, #app.rail .db-badge { width: 40px; justify-content: center; padding: 0; }
+#app.rail .nav-group { align-items: center; }
+#app.rail .nav-group + .nav-label + .nav-group { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+#app.rail .me-row { flex-direction: column; padding: 10px 0 2px; gap: 6px; }
+}
+
+/* Database status badge */
+.db-badge { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 10px; border-radius: 7px; font-size: 12px; color: var(--muted); }
+.db-badge .nav-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); flex: none; }
+.db-dot.ok { background: #3f9f6e; box-shadow: 0 0 0 3px rgba(63, 159, 110, .18); }
+.db-badge.bad { color: var(--danger); }
+
+/* Stat tiles */
+.stat-label { display: flex; align-items: center; gap: 8px; }
+.stat-icon { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; background: var(--hover); color: var(--muted); }
+.stat-sub { font-size: 12px; color: var(--faint); margin-top: 6px; }
+
+/* Breakdown bar lists (single series, one hue) */
+.breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; }
+.bl-title { font-size: 12.5px; font-weight: 500; color: var(--muted); margin: 0 0 8px; }
+.barlist { display: flex; flex-direction: column; }
+.bl-row { position: relative; display: grid; grid-template-columns: 130px minmax(0, 1fr) 32px; align-items: center; gap: 12px; height: 30px; padding: 0 6px; border-radius: 6px; }
+.bl-row:hover { background: var(--hover); }
+.bl-label { display: flex; align-items: center; gap: 8px; font-size: 13px; overflow: hidden; white-space: nowrap; }
+.bl-label span { overflow: hidden; text-overflow: ellipsis; }
+.bl-track { height: 8px; }
+.bl-track i { display: block; height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
+.bl-val { font-size: 12.5px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+.bl-row:hover::after {
+  content: attr(data-tip); position: absolute; right: 44px; bottom: calc(100% - 2px); z-index: 3; pointer-events: none;
+  background: var(--text); color: var(--bg); font-size: 12px; padding: 5px 9px; border-radius: 6px; white-space: nowrap; box-shadow: var(--shadow);
+}
+@media (max-width: 1000px) { .breakdown { grid-template-columns: minmax(0, 1fr); gap: 20px; } }
+
+/* Issue detail */
+.side-inner { position: sticky; top: 76px; }
+.composer { display: flex; gap: 12px; align-items: flex-start; margin-top: 18px; }
+.composer .av { margin-top: 10px; }
+.composer .comment-box { flex: 1; margin-top: 0; min-width: 0; }
+
 /* ============ Mobile ============ */
 .nav-toggle { display: none; }
 @media (max-width: 860px) {
-  #app { grid-template-columns: minmax(0, 1fr); }
+  #app, #app.rail { grid-template-columns: minmax(0, 1fr); }
+  .rail-toggle { display: none; }
   .sidebar { position: fixed; inset: 0 auto 0 0; width: 268px; z-index: 60; transform: translateX(-105%); transition: transform .2s ease; }
   .sidebar.open { transform: none; box-shadow: var(--shadow); }
   .sidebar.open + .scrim { display: block; position: fixed; inset: 0; z-index: 55; background: rgba(0, 0, 0, .3); }
