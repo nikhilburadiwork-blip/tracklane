@@ -1,0 +1,55 @@
+{
+  "meta": {
+    "workspace": "Acme Inc",
+    "teamKey": "TRK",
+    "currentUserId": "m1",
+    "nextIssueNumber": 17
+  },
+  "members": [
+    { "id": "m1", "name": "Alex Rivera",    "color": "#c96442", "createdAt": 1795046400000, "updatedAt": 1795046400000 },
+    { "id": "m2", "name": "Priya Shah",     "color": "#5b8def", "createdAt": 1795046400000, "updatedAt": 1795046400000 },
+    { "id": "m3", "name": "Marcus Lee",     "color": "#3f9f6e", "createdAt": 1795046400000, "updatedAt": 1795046400000 },
+    { "id": "m4", "name": "Sofia Martinez", "color": "#a970d6", "createdAt": 1795046400000, "updatedAt": 1795046400000 },
+    { "id": "m5", "name": "Kenji Tanaka",   "color": "#d4932f", "createdAt": 1795046400000, "updatedAt": 1795046400000 }
+  ],
+  "labels": [
+    { "id": "l1", "name": "Bug",         "color": "#e5484d" },
+    { "id": "l2", "name": "Feature",     "color": "#8e6fd8" },
+    { "id": "l3", "name": "Improvement", "color": "#3e9be9" },
+    { "id": "l4", "name": "Design",      "color": "#e58a3e" },
+    { "id": "l5", "name": "Docs",        "color": "#3f9f6e" },
+    { "id": "l6", "name": "Performance", "color": "#c9a227" }
+  ],
+  "projects": [
+    { "id": "p1", "name": "Mobile app v2",   "description": "Rebuild the mobile app with offline support and a faster home screen.", "status": "in_progress", "leadId": "m2", "targetDate": "2026-12-20", "color": "#5b8def", "createdAt": 1795046400000, "updatedAt": 1795046400000 },
+    { "id": "p2", "name": "Billing revamp",  "description": "Move to usage-based billing and redesign invoices.", "status": "in_progress", "leadId": "m1", "targetDate": "2027-01-15", "color": "#c96442", "createdAt": 1795046400000, "updatedAt": 1795046400000 },
+    { "id": "p3", "name": "Docs site",       "description": "A searchable public documentation site with guides and API reference.", "status": "planned", "leadId": "m3", "targetDate": "2027-02-01", "color": "#3f9f6e", "createdAt": 1795046400000, "updatedAt": 1795046400000 },
+    { "id": "p4", "name": "Onboarding flow", "description": "Shorter signup and a guided first-run checklist.", "status": "completed", "leadId": "m4", "targetDate": "2026-11-20", "color": "#a970d6", "createdAt": 1795046400000, "updatedAt": 1795046400000 }
+  ],
+  "issues": [
+    { "id": "i1",  "number": 1,  "title": "App crashes when opening settings offline", "description": "Steps to reproduce:\n1. Turn on airplane mode\n2. Open the app\n3. Tap Settings\n\nThe app closes immediately. Happens on Android 14 and iOS 18.", "status": "in_progress", "priority": 1, "assigneeId": "m1", "projectId": "p1", "labelIds": ["l1"], "dueDate": "2026-12-05", "creatorId": "m2", "createdAt": 1795651200000, "updatedAt": 1796169600000 },
+    { "id": "i2",  "number": 2,  "title": "Offline sync for drafts", "description": "Drafts written offline should sync automatically when the connection returns.", "status": "todo", "priority": 2, "assigneeId": "m2", "projectId": "p1", "labelIds": ["l2"], "dueDate": "2026-12-14", "creatorId": "m2", "createdAt": 1795392000000, "updatedAt": 1795996800000 },
+    { "id": "i3",  "number": 3,  "title": "Redesign home screen cards", "description": "Use the new card component and reduce visual noise.", "status": "in_review", "priority": 3, "assigneeId": "m4", "projectId": "p1", "labelIds": ["l4", "l3"], "dueDate": null, "creatorId": "m4", "createdAt": 1795392000000, "updatedAt": 1796083200000 },
+    { "id": "i4",  "number": 4,  "title": "Cold start takes over 3 seconds", "description": "Profile app startup and defer non-critical work.", "status": "todo", "priority": 2, "assigneeId": "m5", "projectId": "p1", "labelIds": ["l6"], "dueDate": null, "creatorId": "m1", "createdAt": 1795651200000, "updatedAt": 1795651200000 },
+    { "id": "i5",  "number": 5,  "title": "Usage-based pricing calculator", "description": "Backend service that computes charges from metered usage.", "status": "in_progress", "priority": 2, "assigneeId": "m1", "projectId": "p2", "labelIds": ["l2"], "dueDate": "2026-12-18", "creatorId": "m1", "createdAt": 1795392000000, "updatedAt": 1796256000000 },
+    { "id": "i6",  "number": 6,  "title": "Invoice PDF shows wrong tax total", "description": "Tax is rounded per line instead of on the total.", "status": "todo", "priority": 1, "assigneeId": "m3", "projectId": "p2", "labelIds": ["l1"], "dueDate": "2026-12-01", "creatorId": "m3", "createdAt": 1795824000000, "updatedAt": 1795824000000 },
+    { "id": "i7",  "number": 7,  "title": "New invoice template", "description": "", "status": "backlog", "priority": 3, "assigneeId": "m4", "projectId": "p2", "labelIds": ["l4"], "dueDate": null, "creatorId": "m1", "createdAt": 1795824000000, "updatedAt": 1795824000000 },
+    { "id": "i8",  "number": 8,  "title": "Migrate existing customers to new plans", "description": "Write a migration script and a rollback plan.", "status": "backlog", "priority": 2, "assigneeId": null, "projectId": "p2", "labelIds": [], "dueDate": null, "creatorId": "m1", "createdAt": 1795996800000, "updatedAt": 1795996800000 },
+    { "id": "i9",  "number": 9,  "title": "Set up docs site framework", "description": "Pick a static site generator and set up deploys.", "status": "todo", "priority": 3, "assigneeId": "m3", "projectId": "p3", "labelIds": ["l5"], "dueDate": null, "creatorId": "m3", "createdAt": 1795996800000, "updatedAt": 1795996800000 },
+    { "id": "i10", "number": 10, "title": "Write getting-started guide", "description": "", "status": "backlog", "priority": 4, "assigneeId": "m1", "projectId": "p3", "labelIds": ["l5"], "dueDate": null, "creatorId": "m3", "createdAt": 1795996800000, "updatedAt": 1795996800000 },
+    { "id": "i11", "number": 11, "title": "Add search to docs", "description": "", "status": "backlog", "priority": 0, "assigneeId": null, "projectId": "p3", "labelIds": ["l2"], "dueDate": null, "creatorId": "m3", "createdAt": 1796083200000, "updatedAt": 1796083200000 },
+    { "id": "i12", "number": 12, "title": "Shorten signup form to two steps", "description": "", "status": "done", "priority": 2, "assigneeId": "m4", "projectId": "p4", "labelIds": ["l3"], "dueDate": null, "creatorId": "m4", "createdAt": 1795046400000, "updatedAt": 1796083200000 },
+    { "id": "i13", "number": 13, "title": "First-run checklist", "description": "", "status": "done", "priority": 3, "assigneeId": "m2", "projectId": "p4", "labelIds": ["l2"], "dueDate": null, "creatorId": "m4", "createdAt": 1795046400000, "updatedAt": 1795996800000 },
+    { "id": "i14", "number": 14, "title": "Welcome email copy", "description": "", "status": "canceled", "priority": 4, "assigneeId": null, "projectId": "p4", "labelIds": [], "dueDate": null, "creatorId": "m4", "createdAt": 1795046400000, "updatedAt": 1795651200000 },
+    { "id": "i15", "number": 15, "title": "Keyboard shortcuts cheat sheet", "description": "Show all shortcuts when pressing ?", "status": "todo", "priority": 4, "assigneeId": "m1", "projectId": null, "labelIds": ["l3"], "dueDate": null, "creatorId": "m1", "createdAt": 1796169600000, "updatedAt": 1796169600000 },
+    { "id": "i16", "number": 16, "title": "Dark mode contrast issues in tables", "description": "Muted text is hard to read on dark backgrounds.", "status": "in_review", "priority": 3, "assigneeId": "m5", "projectId": null, "labelIds": ["l4", "l1"], "dueDate": null, "creatorId": "m5", "createdAt": 1795996800000, "updatedAt": 1796169600000 }
+  ],
+  "comments": [
+    { "id": "c1", "kind": "comment", "issueId": "i1", "authorId": "m2", "body": "Reproduced on a Pixel 8. Looks like we read the remote config before checking connectivity.", "createdAt": 1795737600000, "updatedAt": 1795737600000 },
+    { "id": "c2", "kind": "activity", "issueId": "i1", "authorId": "m1", "field": "status", "from": "todo", "to": "in_progress", "createdAt": 1796169600000, "updatedAt": 1796169600000 },
+    { "id": "c3", "kind": "comment", "issueId": "i1", "authorId": "m1", "body": "On it. I'll add a cached fallback for the config.", "createdAt": 1796170000000, "updatedAt": 1796170000000 },
+    { "id": "c4", "kind": "activity", "issueId": "i3", "authorId": "m4", "field": "status", "from": "in_progress", "to": "in_review", "createdAt": 1796083200000, "updatedAt": 1796083200000 },
+    { "id": "c5", "kind": "comment", "issueId": "i5", "authorId": "m3", "body": "Should we round per hour or per minute?", "createdAt": 1796200000000, "updatedAt": 1796200000000 },
+    { "id": "c6", "kind": "activity", "issueId": "i12", "authorId": "m4", "field": "status", "from": "in_review", "to": "done", "createdAt": 1796083200000, "updatedAt": 1796083200000 }
+  ]
+}

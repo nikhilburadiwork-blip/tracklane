@@ -1,0 +1,876 @@
+'use strict';
+/* =====================================================================
+   Tracklane — a local issue tracker
+   Vanilla JS single-page app. Talks to server.ps1 via /api/*.
+   ===================================================================== */
+
+// ---------- small utils ----------
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = (k, v) => { try { v === undefined ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} };
+const load = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } };
+const DAY = 864e5;
+
+const S = {
+  db: null,
+  view: load('tl-view', 'list'),
+  theme: load('tl-theme', 'system'),
+  filters: emptyFilters(),
+  collapsed: {},
+  ctx: { base: () => true, defaults: {} },
+  listKey: null,
+  menu: null, overlay: null, modal: null, draft: null, pal: null,
+  navOpen: false,
+};
+function emptyFilters() { return { q: '', status: [], priority: [], assignee: [], label: [], project: [] }; }
+
+// ---------- domain ----------
+const STATUSES = [
+  { id: 'backlog', name: 'Backlog' }, { id: 'todo', name: 'Todo' }, { id: 'in_progress', name: 'In Progress' },
+  { id: 'in_review', name: 'In Review' }, { id: 'done', name: 'Done' }, { id: 'canceled', name: 'Canceled' },
+];
+const STATUS_MAP = Object.fromEntries(STATUSES.map((s) => [s.id, s]));
+const PRIORITIES = [
+  { id: 1, name: 'Urgent' }, { id: 2, name: 'High' }, { id: 3, name: 'Medium' }, { id: 4, name: 'Low' }, { id: 0, name: 'No priority' },
+];
+const PRIO_MAP = Object.fromEntries(PRIORITIES.map((p) => [p.id, p]));
+const PSTATUS = [
+  { id: 'planned', name: 'Planned', color: '#9c998f' }, { id: 'in_progress', name: 'In progress', color: '#d4932f' },
+  { id: 'paused', name: 'Paused', color: '#e5484d' }, { id: 'completed', name: 'Completed', color: '#6b74d6' },
+];
+const PSTATUS_MAP = Object.fromEntries(PSTATUS.map((p) => [p.id, p]));
+const MEMBER_COLORS = ['#c96442', '#5b8def', '#3f9f6e', '#a970d6', '#d4932f', '#e5484d', '#3fb5b5', '#8a8780'];
+const isOpen = (i) => i.status !== 'done' && i.status !== 'canceled';
+
+const me = () => S.db.meta.currentUserId;
+const byId = (col, id) => (id ? S.db[col].find((x) => x.id === id) : undefined);
+const member = (id) => byId('members', id);
+const issueKey = (i) => `${S.db.meta.teamKey}-${i.number}`;
+const findIssueByKey = (k) => S.db.issues.find((i) => issueKey(i).toLowerCase() === String(k).toLowerCase());
+const prioRank = (p) => (p === 0 ? 5 : p);
+const cmpIssues = (a, b) => prioRank(a.priority) - prioRank(b.priority) || b.updatedAt - a.updatedAt;
+
+function relTime(ms) {
+  const d = (Date.now() - ms) / 1000;
+  if (d < 60) return 'just now';
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  if (d < 86400 * 30) return `${Math.floor(d / 86400)}d ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+const shortDate = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+const fmtDue = (s) => (s ? new Date(s + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: new Date(s).getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined }) : '');
+const isOverdue = (s) => !!s && new Date(s + 'T23:59:59') < new Date();
+
+// ---------- icons ----------
+const svg = (inner, size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
+const I = {
+  plus: svg('<path d="M8 3.5v9M3.5 8h9"/>'),
+  search: svg('<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/>'),
+  chev: svg('<path d="M4.5 6.5L8 10l3.5-3.5"/>', 14),
+  chevR: svg('<path d="M6.5 4.5L10 8l-3.5 3.5"/>', 12),
+  check: svg('<path d="M3.5 8.5l3 3 6-7"/>', 14),
+  x: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
+  list: svg('<path d="M3 4.5h10M3 8h10M3 11.5h10"/>', 14),
+  board: svg('<rect x="2.5" y="3" width="3" height="10" rx="1"/><rect x="6.5" y="3" width="3" height="7" rx="1"/><rect x="10.5" y="3" width="3" height="5" rx="1"/>', 14),
+  home: svg('<path d="M2.5 7.2L8 2.8l5.5 4.4v6.3a.5.5 0 01-.5.5H3a.5.5 0 01-.5-.5z"/><path d="M6.5 14v-4h3v4"/>'),
+  me: svg('<circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5c.8-2.4 2.8-3.5 5-3.5s4.2 1.1 5 3.5"/>'),
+  issues: svg('<path d="M8 2l6 3-6 3-6-3z"/><path d="M2 8l6 3 6-3"/><path d="M2 11l6 3 6-3"/>'),
+  projects: svg('<path d="M8 1.8l5.5 3v6.4L8 14.2l-5.5-3V4.8z"/><path d="M2.5 4.8L8 8l5.5-3.2M8 8v6.2"/>'),
+  settings: svg('<path d="M2.5 4.5h7M12.5 4.5h1M2.5 11.5h1M6.5 11.5h7"/><circle cx="11" cy="4.5" r="1.5"/><circle cx="5" cy="11.5" r="1.5"/>'),
+  trash: svg('<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/>', 14),
+  link: svg('<path d="M7 9a2.5 2.5 0 003.5 0l2-2a2.5 2.5 0 00-3.5-3.5l-.7.7"/><path d="M9 7a2.5 2.5 0 00-3.5 0l-2 2a2.5 2.5 0 003.5 3.5l.7-.7"/>', 14),
+  menu: svg('<path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>'),
+  moon: svg('<path d="M13 9.5A5.5 5.5 0 016.5 3a5.5 5.5 0 106.5 6.5z"/>'),
+  sun: svg('<circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M3.4 12.6l.9-.9M11.7 4.3l.9-.9"/>'),
+  monitor: svg('<rect x="2" y="3" width="12" height="8.5" rx="1.2"/><path d="M6 14h4M8 11.5V14"/>'),
+  edit: svg('<path d="M10.5 3l2.5 2.5L6 12.5H3.5V10z"/>'),
+  tag: svg('<path d="M2.5 2.5h5l6 6-5 5-6-6z"/><circle cx="5.3" cy="5.3" r=".8"/>', 14),
+  cal: svg('<rect x="2.5" y="3.5" width="11" height="10" rx="1.5"/><path d="M2.5 6.5h11M5.5 2v3M10.5 2v3"/>', 14),
+};
+const LOGO = `<svg viewBox="0 0 20 20" width="22" height="22"><rect width="20" height="20" rx="5" fill="var(--accent)"/><path d="M5 13.5l4-7M9 13.5l4-7M13 13.5l2-3.5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+
+function statusIcon(id, size = 14) {
+  const w = (inner) => `<svg width="${size}" height="${size}" viewBox="0 0 14 14" fill="none">${inner}</svg>`;
+  switch (id) {
+    case 'backlog': return w('<circle cx="7" cy="7" r="5.75" stroke="#9c998f" stroke-width="1.5" stroke-dasharray="2.2 2.2"/>');
+    case 'todo': return w('<circle cx="7" cy="7" r="5.75" stroke="#9c998f" stroke-width="1.5"/>');
+    case 'in_progress': return w('<circle cx="7" cy="7" r="5.75" stroke="#d4932f" stroke-width="1.5"/><path d="M7 3.5a3.5 3.5 0 010 7z" fill="#d4932f"/>');
+    case 'in_review': return w('<circle cx="7" cy="7" r="5.75" stroke="#3f9f6e" stroke-width="1.5"/><path d="M7 7V3.5a3.5 3.5 0 11-3.5 3.5z" fill="#3f9f6e"/>');
+    case 'done': return w('<circle cx="7" cy="7" r="6.5" fill="#6b74d6"/><path d="M4.4 7.2l1.8 1.8 3.4-3.7" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>');
+    case 'canceled': return w('<circle cx="7" cy="7" r="6.5" fill="#9c998f"/><path d="M5 5l4 4M9 5l-4 4" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>');
+    default: return w('');
+  }
+}
+function prioIcon(p, size = 14) {
+  const w = (inner) => `<svg width="${size}" height="${size}" viewBox="0 0 14 14">${inner}</svg>`;
+  if (p === 1) return w('<rect x=".5" y=".5" width="13" height="13" rx="3" fill="#e5573f"/><path d="M7 3.5v4.2" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><circle cx="7" cy="10.2" r="1" fill="#fff"/>');
+  if (!p) return w('<g fill="var(--faint)"><circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/><circle cx="11" cy="7" r="1.1"/></g>');
+  const on = { 2: 3, 3: 2, 4: 1 }[p];
+  const bar = (x, y, h, k) => `<rect x="${x}" y="${y}" width="3" height="${h}" rx="1" fill="var(--muted)" opacity="${k < on ? 1 : 0.3}"/>`;
+  return w(bar(1.5, 8, 4.5, 0) + bar(5.5, 5.5, 7, 1) + bar(9.5, 2.5, 10, 2));
+}
+const dot = (c) => `<span class="dot" style="background:${esc(c)}"></span>`;
+function avatar(id, size = '') {
+  const m = member(id);
+  if (!m) return `<span class="av av-empty ${size}" title="Unassigned"></span>`;
+  const ini = m.name.trim().split(/\s+/).map((s) => s[0]).slice(0, 2).join('').toUpperCase();
+  return `<span class="av ${size}" style="background:${esc(m.color)}" title="${esc(m.name)}">${esc(ini)}</span>`;
+}
+const themeIcon = () => ({ light: I.sun, dark: I.moon, system: I.monitor }[S.theme] || I.monitor);
+
+// ---------- API ----------
+const api = {
+  async call(method, url, body) {
+    const res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    if (!res.ok) { let msg = res.statusText; try { msg = (await res.json()).error || msg; } catch (e) {} throw new Error(msg); }
+    return res.status === 204 ? null : res.json();
+  },
+  state: () => api.call('GET', '/api/state'),
+  create: (col, data) => api.call('POST', `/api/${col}`, data),
+  update: (col, id, data) => api.call('PATCH', `/api/${col}/${id}`, data),
+  remove: (col, id) => api.call('DELETE', `/api/${col}/${id}`),
+  meta: (data) => api.call('PATCH', '/api/meta', data),
+};
+/** Run a write, reload state, re-render. */
+async function mutate(fn, okMsg) {
+  try {
+    const r = await fn();
+    S.db = await api.state();
+    render();
+    if (okMsg) toast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
+    return r ?? true;
+  } catch (e) {
+    toast('Error: ' + e.message, true);
+    return null;
+  }
+}
+/** Save without re-rendering (used while the user is typing). */
+async function saveQuiet(id, patch) {
+  try {
+    const r = await api.update('issues', id, patch);
+    const i = byId('issues', id); if (i) Object.assign(i, r);
+  } catch (e) { toast('Error: ' + e.message, true); }
+}
+const timers = {};
+const debounce = (key, ms, fn) => { clearTimeout(timers[key]); timers[key] = setTimeout(fn, ms); };
+
+// ---------- theme ----------
+function applyTheme() {
+  if (S.theme === 'light' || S.theme === 'dark') document.documentElement.dataset.theme = S.theme;
+  else delete document.documentElement.dataset.theme;
+}
+function setTheme(t) { S.theme = t; store('tl-theme', t === 'system' ? undefined : t); applyTheme(); render(); }
+const cycleTheme = () => setTheme({ system: 'light', light: 'dark', dark: 'system' }[S.theme] || 'system');
+
+// ---------- toast ----------
+function toast(msg, err) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (err ? ' err' : '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 300); }, 2600);
+}
+
+// ---------- router ----------
+function parseRoute() {
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  return { name: parts[0] || 'overview', arg: parts[1] ? decodeURIComponent(parts[1]) : null };
+}
+window.addEventListener('hashchange', () => {
+  S.navOpen = false; closeMenu(); closeModal(); render();
+  $('main')?.scrollTo(0, 0);
+});
+
+function render() {
+  if (!S.db) return;
+  const r = parseRoute();
+  S.ctx = { base: () => true, defaults: {} };
+  const main = page(r);
+  $('#app').innerHTML = `<aside class="sidebar ${S.navOpen ? 'open' : ''}">${sidebar(r)}</aside><div class="scrim" data-act="close-nav"></div><main>${main}</main>`;
+  const t = $('#f-title'); if (t) autosize(t);
+  const d = $('#f-desc'); if (d) autosize(d);
+  updateCount();
+  document.title = pageTitle(r) + ' · Tracklane';
+}
+function page(r) {
+  switch (r.name) {
+    case 'overview': return overviewPage();
+    case 'my-issues': return issuesPage({ key: 'my', title: 'My issues', subtitle: 'Issues assigned to you.', base: (i) => i.assigneeId === me(), defaults: { assigneeId: me() } });
+    case 'issues': return issuesPage({ key: 'all', title: 'Issues', subtitle: `All issues in ${esc(S.db.meta.workspace)}.` });
+    case 'projects': return r.arg ? projectPage(r.arg) : projectsPage();
+    case 'issue': return issuePage(r.arg);
+    case 'settings': return settingsPage();
+    default: return notFound('Page not found');
+  }
+}
+function pageTitle(r) {
+  if (r.name === 'issue') { const i = findIssueByKey(r.arg); return i ? `${issueKey(i)} ${i.title}` : 'Issue'; }
+  if (r.name === 'projects' && r.arg) return byId('projects', r.arg)?.name || 'Project';
+  return { overview: 'Overview', 'my-issues': 'My issues', issues: 'Issues', projects: 'Projects', settings: 'Settings' }[r.name] || 'Tracklane';
+}
+const navToggle = () => `<button class="ib nav-toggle" data-act="toggle-nav" title="Menu">${I.menu}</button>`;
+const notFound = (msg) => `<div class="empty"><h3>${esc(msg)}</h3><p>It may have been deleted.</p><a class="btn" href="#/issues">Back to issues</a></div>`;
+
+// ---------- sidebar ----------
+function sidebar(r) {
+  const nav = (href, icon, label, active, count = '') =>
+    `<a class="nav ${active ? 'on' : ''}" href="${href}">${icon}<span class="nav-text">${label}</span>${count !== '' ? `<span class="nav-count">${count}</span>` : ''}</a>`;
+  const myOpen = S.db.issues.filter((i) => i.assigneeId === me() && isOpen(i)).length;
+  const projects = S.db.projects.filter((p) => p.status !== 'completed');
+  return `
+    <div class="ws"><span class="ws-logo">${LOGO}</span><span class="ws-name">${esc(S.db.meta.workspace)}</span></div>
+    <div class="side-actions">
+      <button class="side-search" data-act="palette">${I.search}<span>Search</span><kbd>Ctrl K</kbd></button>
+      <button class="ib new" data-act="new-issue" title="New issue (C)">${I.edit}</button>
+    </div>
+    <nav class="nav-group">
+      ${nav('#/overview', I.home, 'Overview', r.name === 'overview')}
+      ${nav('#/my-issues', I.me, 'My issues', r.name === 'my-issues', myOpen || '')}
+      ${nav('#/issues', I.issues, 'Issues', r.name === 'issues' || r.name === 'issue')}
+      ${nav('#/projects', I.projects, 'Projects', r.name === 'projects' && !r.arg)}
+    </nav>
+    <div class="nav-label">Active projects</div>
+    <nav class="nav-group">
+      ${projects.map((p) => nav('#/projects/' + p.id, `<span class="nav-dot" style="background:${esc(p.color)}"></span>`, esc(p.name), r.name === 'projects' && r.arg === p.id)).join('')}
+      <button class="nav" data-act="new-project">${I.plus}<span class="nav-text">New project</span></button>
+    </nav>
+    <div class="side-foot">
+      ${nav('#/settings', I.settings, 'Settings', r.name === 'settings')}
+      <div class="me-row">${avatar(me(), 'sm')}<span class="me-name">${esc(member(me())?.name || '')}</span>
+        <button class="ib" data-act="cycle-theme" title="Theme: ${S.theme}">${themeIcon()}</button></div>
+    </div>`;
+}
+
+// ---------- shared bits ----------
+const labelsHtml = (i) => (i.labelIds || []).map((id) => { const l = byId('labels', id); return l ? `<span class="lbl"><i style="background:${esc(l.color)}"></i>${esc(l.name)}</span>` : ''; }).join('');
+const projChip = (i) => { const p = byId('projects', i.projectId); return p ? `<span class="proj-chip">${dot(p.color)}${esc(p.name)}</span>` : ''; };
+const dueChip = (i) => (i.dueDate ? `<span class="due ${isOverdue(i.dueDate) && isOpen(i) ? 'overdue' : ''}" title="Due date">${I.cal}${fmtDue(i.dueDate)}</span>` : '');
+const pstatusChip = (s) => { const x = PSTATUS_MAP[s] || PSTATUS[0]; return `<span class="pstatus"><i style="background:${x.color}"></i>${x.name}</span>`; };
+function projStats(pid) {
+  const is = S.db.issues.filter((i) => i.projectId === pid && i.status !== 'canceled');
+  const done = is.filter((i) => i.status === 'done').length;
+  return { total: is.length, done, pct: is.length ? Math.round((done * 100) / is.length) : 0 };
+}
+
+function issueRow(i, compact = false) {
+  return `<div class="row" data-open="${i.id}">
+    <button class="ib sm" data-menu="priority" data-id="${i.id}" title="Priority: ${PRIO_MAP[i.priority]?.name}">${prioIcon(i.priority)}</button>
+    <span class="key">${issueKey(i)}</span>
+    <button class="ib sm" data-menu="status" data-id="${i.id}" title="Status: ${STATUS_MAP[i.status]?.name}">${statusIcon(i.status)}</button>
+    <span class="row-title">${esc(i.title)}</span>
+    <span class="row-meta">
+      ${compact ? dueChip(i) : `${labelsHtml(i)}${projChip(i)}${dueChip(i)}<span class="date">${shortDate(i.createdAt)}</span>`}
+      <button class="ib sm" data-menu="assignee" data-id="${i.id}" title="Assignee">${avatar(i.assigneeId)}</button>
+    </span>
+  </div>`;
+}
+
+// ---------- issues page (list + board) ----------
+const FILTERS = [
+  { key: 'status', label: 'Status', items: () => STATUSES.map((s) => ({ value: s.id, label: s.name, icon: statusIcon(s.id) })) },
+  { key: 'priority', label: 'Priority', items: () => PRIORITIES.map((p) => ({ value: p.id, label: p.name, icon: prioIcon(p.id) })) },
+  { key: 'assignee', label: 'Assignee', items: () => [{ value: 'none', label: 'Unassigned', icon: avatar(null, 'xs') }, ...S.db.members.map((m) => ({ value: m.id, label: m.name, icon: avatar(m.id, 'xs') }))] },
+  { key: 'label', label: 'Label', items: () => S.db.labels.map((l) => ({ value: l.id, label: l.name, icon: dot(l.color) })) },
+  { key: 'project', label: 'Project', items: () => [{ value: 'none', label: 'No project', icon: I.projects }, ...S.db.projects.map((p) => ({ value: p.id, label: p.name, icon: dot(p.color) }))] },
+];
+const hasFilters = () => FILTERS.some((x) => S.filters[x.key].length) || !!S.filters.q.trim();
+
+function filteredIssues() {
+  const f = S.filters, q = f.q.trim().toLowerCase();
+  return S.db.issues.filter(S.ctx.base).filter((i) =>
+    (!f.status.length || f.status.includes(i.status)) &&
+    (!f.priority.length || f.priority.includes(i.priority)) &&
+    (!f.assignee.length || f.assignee.includes(i.assigneeId || 'none')) &&
+    (!f.label.length || (i.labelIds || []).some((l) => f.label.includes(l))) &&
+    (!f.project.length || f.project.includes(i.projectId || 'none')) &&
+    (!q || i.title.toLowerCase().includes(q) || issueKey(i).toLowerCase().includes(q) || (i.description || '').toLowerCase().includes(q))
+  ).sort(cmpIssues);
+}
+
+function issuesPage({ key, title, subtitle = '', base = () => true, defaults = {}, headerExtra = '', crumbs = '', titleIcon = '' }) {
+  S.ctx = { base, defaults };
+  if (S.listKey !== key) { S.filters = emptyFilters(); S.listKey = key; }
+  return `
+  <header class="page-head">
+    ${crumbs ? `<div class="crumbs-top">${crumbs}</div>` : ''}
+    <div class="page-head-row">
+      ${navToggle()}
+      <div><h1 class="page-title">${titleIcon}${esc(title)}</h1>${subtitle ? `<p class="page-sub">${subtitle}</p>` : ''}</div>
+      <span class="spacer"></span>
+      <div class="seg">
+        <button class="${S.view === 'list' ? 'on' : ''}" data-act="view" data-view="list">${I.list}<span class="btn-t">List</span></button>
+        <button class="${S.view === 'board' ? 'on' : ''}" data-act="view" data-view="board">${I.board}<span class="btn-t">Board</span></button>
+      </div>
+      <button class="btn primary" data-act="new-issue">${I.plus}<span class="btn-t">New issue</span></button>
+    </div>
+    ${headerExtra}
+    ${filterBar()}
+  </header>
+  <section id="issues-body" class="issues-body ${S.view}">${issuesBody()}</section>`;
+}
+
+function filterBar() {
+  const f = S.filters;
+  return `<div class="filters">
+    <label class="search-box">${I.search}<input id="issue-search" placeholder="Search issues…  ( / )" value="${esc(f.q)}" autocomplete="off"></label>
+    ${FILTERS.map((x) => { const n = f[x.key].length; return `<button class="chip ${n ? 'on' : ''}" data-act="filter" data-key="${x.key}">${x.label}${n ? ` <b>${n}</b>` : ''}${I.chev}</button>`; }).join('')}
+    ${hasFilters() ? `<button class="chip ghost" data-act="clear-filters">Clear</button>` : ''}
+    <span class="spacer"></span><span class="count" id="issue-count"></span>
+  </div>`;
+}
+
+function issuesBody() {
+  const list = filteredIssues();
+  if (S.view === 'board') return boardHtml(list);
+  const groups = STATUSES.map((s) => ({ s, items: list.filter((i) => i.status === s.id) })).filter((g) => g.items.length);
+  if (!groups.length) return emptyIssues();
+  return groups.map(({ s, items }) => `
+    <div class="group">
+      <div class="group-head" data-act="toggle-group" data-status="${s.id}">
+        <span class="caret ${S.collapsed[s.id] ? 'closed' : ''}">${I.chev}</span>${statusIcon(s.id)}
+        <span>${s.name}</span><span class="cnt">${items.length}</span><span class="spacer"></span>
+        <button class="ib sm" data-act="new-issue" data-status="${s.id}" title="New ${s.name} issue">${I.plus}</button>
+      </div>
+      ${S.collapsed[s.id] ? '' : items.map((i) => issueRow(i)).join('')}
+    </div>`).join('');
+}
+function emptyIssues() {
+  return hasFilters()
+    ? `<div class="empty"><h3>No matching issues</h3><p>Try changing or clearing your filters.</p><button class="btn" data-act="clear-filters">Clear filters</button></div>`
+    : `<div class="empty"><h3>No issues here yet</h3><p>Create an issue to start tracking work.</p><button class="btn primary" data-act="new-issue">${I.plus} New issue</button></div>`;
+}
+function boardHtml(list) {
+  return `<div class="board">${STATUSES.map((s) => {
+    const items = list.filter((i) => i.status === s.id);
+    return `<div class="col" data-status="${s.id}">
+      <div class="col-head">${statusIcon(s.id)}<span>${s.name}</span><span class="cnt">${items.length}</span><span class="spacer"></span>
+        <button class="ib sm" data-act="new-issue" data-status="${s.id}" title="New issue">${I.plus}</button></div>
+      <div class="col-body">${items.map(cardHtml).join('')}</div></div>`;
+  }).join('')}</div>`;
+}
+function cardHtml(i) {
+  return `<div class="card-i" draggable="true" data-open="${i.id}">
+    <div class="ci-top"><span class="key">${issueKey(i)}</span><span class="spacer"></span>
+      <button class="ib sm" data-menu="assignee" data-id="${i.id}">${avatar(i.assigneeId, 'xs')}</button></div>
+    <div class="ci-title">${statusIcon(i.status)}<span>${esc(i.title)}</span></div>
+    <div class="ci-meta"><button class="ib sm" data-menu="priority" data-id="${i.id}" title="Priority">${prioIcon(i.priority)}</button>${labelsHtml(i)}${dueChip(i)}</div>
+  </div>`;
+}
+function refreshIssues(withFilters = true) {
+  const body = $('#issues-body'); if (!body) return;
+  body.innerHTML = issuesBody();
+  if (withFilters) { const fb = $('.filters'); if (fb) fb.outerHTML = filterBar(); }
+  updateCount();
+}
+function updateCount() {
+  const c = $('#issue-count'); if (!c) return;
+  const n = filteredIssues().length; c.textContent = `${n} issue${n === 1 ? '' : 's'}`;
+}
+
+// ---------- issue detail ----------
+function issuePage(key) {
+  const iss = findIssueByKey(key);
+  if (!iss) return notFound('Issue not found');
+  const proj = byId('projects', iss.projectId);
+  const feed = S.db.comments.filter((c) => c.issueId === iss.id).sort((a, b) => a.createdAt - b.createdAt);
+  return `
+  <header class="page-head slim"><div class="page-head-row">${navToggle()}
+    <nav class="crumbs"><a href="#/issues">Issues</a>${proj ? `${I.chevR}<a href="#/projects/${proj.id}">${esc(proj.name)}</a>` : ''}${I.chevR}<span class="cur">${issueKey(iss)}</span></nav>
+    <span class="spacer"></span>
+    <button class="btn ghost sm" data-act="copy-link">${I.link}<span class="btn-t">Copy link</span></button>
+    <button class="btn ghost sm danger" data-act="delete-issue" data-id="${iss.id}">${I.trash}<span class="btn-t">Delete</span></button>
+  </div></header>
+  <div class="issue-layout">
+    <article class="issue-main">
+      <textarea class="issue-title" id="f-title" rows="1" data-id="${iss.id}" aria-label="Title">${esc(iss.title)}</textarea>
+      <textarea class="issue-desc" id="f-desc" data-id="${iss.id}" placeholder="Add a description…" aria-label="Description">${esc(iss.description || '')}</textarea>
+      <div class="activity"><h3>Activity</h3>
+        <div class="feed">
+          <div class="feed-item">${avatar(iss.creatorId, 'xs')}<span><b>${esc(member(iss.creatorId)?.name || 'Someone')}</b> created the issue</span><span class="when">${relTime(iss.createdAt)}</span></div>
+          ${feed.map(feedItem).join('')}
+        </div>
+        <div class="comment-box"><textarea id="f-comment" placeholder="Leave a comment…"></textarea>
+          <div class="comment-actions"><span class="hint" style="margin-right:auto">Ctrl+Enter to send</span><button class="btn primary sm" data-act="comment" data-id="${iss.id}">Comment</button></div></div>
+      </div>
+    </article>
+    <aside class="issue-side">${propsPanel(iss)}</aside>
+  </div>`;
+}
+function activityText(c) {
+  const names = {
+    status: (v) => STATUS_MAP[v]?.name, priority: (v) => PRIO_MAP[v]?.name,
+    assigneeId: (v) => (v ? member(v)?.name : 'Unassigned'), projectId: (v) => (v ? byId('projects', v)?.name : 'No project'),
+  };
+  const label = { status: 'status', priority: 'priority', assigneeId: 'assignee', projectId: 'project' }[c.field] || c.field;
+  const n = names[c.field] || ((v) => v);
+  return `changed ${label} from <b>${esc(n(c.from) || 'none')}</b> to <b>${esc(n(c.to) || 'none')}</b>`;
+}
+function feedItem(c) {
+  const who = esc(member(c.authorId)?.name || 'Someone');
+  if (c.kind === 'activity') return `<div class="feed-item">${avatar(c.authorId, 'xs')}<span><b>${who}</b> ${activityText(c)}</span><span class="when">${relTime(c.createdAt)}</span></div>`;
+  return `<div class="comment"><div class="comment-head">${avatar(c.authorId, 'xs')}<b>${who}</b><span class="when">${relTime(c.createdAt)}</span>
+    <button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button></div>
+    <div class="comment-body">${esc(c.body).replace(/\n/g, '<br>')}</div></div>`;
+}
+function propsPanel(i) {
+  const p = byId('projects', i.projectId);
+  const prop = (name, html) => `<div class="prop"><span class="prop-name">${name}</span><div>${html}</div></div>`;
+  return `<div class="props">
+    ${prop('Status', `<button class="prop-btn" data-menu="status" data-id="${i.id}">${statusIcon(i.status)} ${STATUS_MAP[i.status]?.name}</button>`)}
+    ${prop('Priority', `<button class="prop-btn" data-menu="priority" data-id="${i.id}">${prioIcon(i.priority)} ${PRIO_MAP[i.priority]?.name}</button>`)}
+    ${prop('Assignee', `<button class="prop-btn" data-menu="assignee" data-id="${i.id}">${avatar(i.assigneeId, 'xs')} ${esc(member(i.assigneeId)?.name || 'Unassigned')}</button>`)}
+    ${prop('Labels', `<div class="prop-labels">${labelsHtml(i)}<button class="prop-btn add" data-menu="labels" data-id="${i.id}">${I.plus}${(i.labelIds || []).length ? '' : 'Add label'}</button></div>`)}
+    ${prop('Project', `<button class="prop-btn" data-menu="project" data-id="${i.id}">${p ? dot(p.color) : I.projects} ${esc(p?.name || 'No project')}</button>`)}
+    ${prop('Due date', `<input type="date" class="prop-date" data-id="${i.id}" value="${esc(i.dueDate || '')}">`)}
+  </div>
+  <div class="side-meta">Created ${relTime(i.createdAt)} by ${esc(member(i.creatorId)?.name || 'someone')}<br>Updated ${relTime(i.updatedAt)}</div>`;
+}
+function autosize(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }
+
+// ---------- property menus (used by rows, cards, detail panel and the new-issue modal) ----------
+function propTarget(id) {
+  if (id === 'draft') return { get: () => S.draft, set: (patch) => { Object.assign(S.draft, patch); refreshDraft(); } };
+  return { get: () => byId('issues', id), set: (patch) => mutate(() => api.update('issues', id, patch)) };
+}
+function openPropMenu(anchor, kind, id) {
+  const t = propTarget(id), cur = t.get();
+  if (!cur) return;
+  const cfg = {
+    status: () => ({ items: STATUSES.map((s) => ({ value: s.id, label: s.name, icon: statusIcon(s.id) })), selected: [cur.status], onPick: (v) => t.set({ status: v }) }),
+    priority: () => ({ items: PRIORITIES.map((p) => ({ value: p.id, label: p.name, icon: prioIcon(p.id) })), selected: [cur.priority], onPick: (v) => t.set({ priority: v }) }),
+    assignee: () => ({ items: [{ value: null, label: 'Unassigned', icon: avatar(null, 'xs') }, ...S.db.members.map((m) => ({ value: m.id, label: m.name + (m.id === me() ? ' (you)' : ''), icon: avatar(m.id, 'xs') }))], selected: [cur.assigneeId ?? null], onPick: (v) => t.set({ assigneeId: v }) }),
+    project: () => ({ items: [{ value: null, label: 'No project', icon: I.projects }, ...S.db.projects.map((p) => ({ value: p.id, label: p.name, icon: dot(p.color) }))], selected: [cur.projectId ?? null], onPick: (v) => t.set({ projectId: v }) }),
+    labels: () => ({ multi: true, items: S.db.labels.map((l) => ({ value: l.id, label: l.name, icon: dot(l.color) })), selected: [...(cur.labelIds || [])], onPick: (v) => t.set({ labelIds: v }) }),
+  }[kind];
+  if (cfg) openMenu(anchor, cfg());
+}
+
+function openMenu(anchor, { items, selected = [], multi = false, onPick }) {
+  closeMenu();
+  let sel = [...selected], q = '', active = 0;
+  const el = document.createElement('div');
+  el.className = 'menu';
+  el.innerHTML = `<input class="menu-search" placeholder="Filter…" autocomplete="off"><div class="menu-list"></div>`;
+  document.body.appendChild(el);
+  const list = $('.menu-list', el), input = $('.menu-search', el);
+  const visible = () => items.filter((it) => it.label.toLowerCase().includes(q.toLowerCase()));
+  const draw = () => {
+    const v = visible(); active = Math.min(active, Math.max(0, v.length - 1));
+    list.innerHTML = v.length ? v.map((it, ix) => `<div class="menu-item ${ix === active ? 'active' : ''}" data-ix="${ix}"><span class="mi-icon">${it.icon || ''}</span><span class="mi-label">${esc(it.label)}</span>${sel.includes(it.value) ? `<span class="mi-check">${I.check}</span>` : ''}</div>`).join('') : `<div class="menu-empty">No results</div>`;
+  };
+  const setActive = (ix) => { active = ix; $$('.menu-item', list).forEach((m) => m.classList.toggle('active', +m.dataset.ix === ix)); $(`.menu-item[data-ix="${ix}"]`, list)?.scrollIntoView({ block: 'nearest' }); };
+  const pick = (ix) => {
+    const it = visible()[ix]; if (!it) return;
+    if (multi) { sel = sel.includes(it.value) ? sel.filter((x) => x !== it.value) : [...sel, it.value]; draw(); onPick(sel); }
+    else { closeMenu(); onPick(it.value); }
+  };
+  list.addEventListener('mousedown', (e) => e.preventDefault());
+  list.addEventListener('click', (e) => { const m = e.target.closest('.menu-item'); if (m) pick(+m.dataset.ix); });
+  list.addEventListener('mousemove', (e) => { const m = e.target.closest('.menu-item'); if (m && +m.dataset.ix !== active) setActive(+m.dataset.ix); });
+  input.addEventListener('input', () => { q = input.value; active = 0; draw(); });
+  input.addEventListener('keydown', (e) => {
+    const n = visible().length;
+    if (e.key === 'ArrowDown' && n) { e.preventDefault(); setActive((active + 1) % n); }
+    else if (e.key === 'ArrowUp' && n) { e.preventDefault(); setActive((active - 1 + n) % n); }
+    else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); pick(active); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+  });
+  draw();
+  const r = anchor.getBoundingClientRect();
+  el.style.left = Math.max(8, Math.min(r.left, innerWidth - 248)) + 'px';
+  el.style.top = r.bottom + 4 + 'px';
+  const h = el.offsetHeight;
+  if (r.bottom + 4 + h > innerHeight - 8) el.style.top = Math.max(8, r.top - h - 4) + 'px';
+  input.focus();
+  S.menu = el;
+}
+function closeMenu() { S.menu?.remove(); S.menu = null; }
+document.addEventListener('mousedown', (e) => { if (S.menu && !S.menu.contains(e.target)) closeMenu(); }, true);
+
+// ---------- modals ----------
+function openModal(html, cls = '') {
+  closeModal();
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  ov.innerHTML = `<div class="modal ${cls}" role="dialog" aria-modal="true">${html}</div>`;
+  ov.addEventListener('mousedown', (e) => { if (e.target === ov) closeModal(); });
+  document.body.appendChild(ov);
+  S.overlay = ov; S.modal = ov.firstElementChild;
+}
+function closeModal() { S.overlay?.remove(); S.overlay = null; S.modal = null; }
+
+function openNewIssue(over = {}) {
+  closeMenu();
+  S.draft = { title: '', description: '', status: 'todo', priority: 0, assigneeId: null, projectId: null, labelIds: [], dueDate: null, ...S.ctx.defaults, ...over };
+  openModal(`
+    <div class="modal-head"><span class="crumb-chip">${esc(S.db.meta.teamKey)}</span>${I.chevR}<span>New issue</span><span class="spacer"></span><button class="ib" data-act="close-modal" title="Close (Esc)">${I.x}</button></div>
+    <input id="d-title" class="d-title" placeholder="Issue title" autocomplete="off">
+    <textarea id="d-desc" class="d-desc" placeholder="Add a description…"></textarea>
+    <div class="d-props" id="d-props">${draftProps()}</div>
+    <div class="modal-foot"><span class="hint">Ctrl+Enter to create</span><span class="spacer"></span>
+      <button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn primary" data-act="create-issue">Create issue</button></div>`, 'modal-issue');
+  $('#d-title').focus();
+}
+function draftProps() {
+  const d = S.draft, p = byId('projects', d.projectId);
+  return `
+    <button class="pill" data-menu="status" data-id="draft">${statusIcon(d.status)} ${STATUS_MAP[d.status].name}</button>
+    <button class="pill" data-menu="priority" data-id="draft">${prioIcon(d.priority)} ${d.priority ? PRIO_MAP[d.priority].name : 'Priority'}</button>
+    <button class="pill" data-menu="assignee" data-id="draft">${avatar(d.assigneeId, 'xs')} ${d.assigneeId ? esc(member(d.assigneeId)?.name) : 'Assignee'}</button>
+    <button class="pill" data-menu="project" data-id="draft">${p ? dot(p.color) : I.projects} ${p ? esc(p.name) : 'Project'}</button>
+    <button class="pill" data-menu="labels" data-id="draft">${I.tag} ${d.labelIds.length ? d.labelIds.map((id) => esc(byId('labels', id)?.name)).join(', ') : 'Labels'}</button>
+    <label class="pill date-pill" title="Due date">${I.cal}<input type="date" id="d-due" value="${esc(d.dueDate || '')}"></label>`;
+}
+function refreshDraft() { const el = $('#d-props'); if (el) el.innerHTML = draftProps(); }
+async function createIssue() {
+  const title = $('#d-title').value.trim();
+  if (!title) { $('#d-title').focus(); toast('Give the issue a title', true); return; }
+  const data = { ...S.draft, title, description: $('#d-desc').value, dueDate: $('#d-due').value || null, creatorId: me() };
+  closeModal();
+  await mutate(() => api.create('issues', data), (r) => `Created ${S.db.meta.teamKey}-${r.number}`);
+}
+
+const PROJECT_COLORS = ['#5b8def', '#c96442', '#3f9f6e', '#a970d6', '#d4932f', '#e5484d', '#3fb5b5', '#8a8780'];
+function openProjectModal(p = null) {
+  const v = p || { name: '', description: '', status: 'planned', leadId: me(), targetDate: '', color: PROJECT_COLORS[S.db.projects.length % PROJECT_COLORS.length] };
+  const colors = PROJECT_COLORS.includes(v.color) ? PROJECT_COLORS : [v.color, ...PROJECT_COLORS];
+  openModal(`
+    <div class="modal-head"><b>${p ? 'Edit project' : 'New project'}</b><span class="spacer"></span><button class="ib" data-act="close-modal">${I.x}</button></div>
+    <div class="form">
+      <label>Name<input id="p-name" value="${esc(v.name)}" placeholder="e.g. Mobile app v2" autocomplete="off"></label>
+      <label>Description<textarea id="p-desc" rows="3" placeholder="What is this project about?">${esc(v.description || '')}</textarea></label>
+      <div class="form-row">
+        <label>Status<select id="p-status">${PSTATUS.map((s) => `<option value="${s.id}" ${s.id === v.status ? 'selected' : ''}>${s.name}</option>`).join('')}</select></label>
+        <label>Lead<select id="p-lead"><option value="">No lead</option>${S.db.members.map((m) => `<option value="${m.id}" ${m.id === v.leadId ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
+        <label>Target date<input type="date" id="p-target" value="${esc(v.targetDate || '')}"></label>
+      </div>
+      <label>Color<div class="swatches">${colors.map((c) => `<label class="sw"><input type="radio" name="p-color" value="${esc(c)}" ${c === v.color ? 'checked' : ''}><span style="background:${esc(c)}"></span></label>`).join('')}</div></label>
+    </div>
+    <div class="modal-foot">${p ? `<button class="btn ghost danger" data-act="delete-project" data-id="${p.id}">${I.trash} Delete</button>` : ''}<span class="spacer"></span>
+      <button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn primary" data-act="save-project" data-id="${p?.id || ''}">${p ? 'Save changes' : 'Create project'}</button></div>`, 'modal-form');
+  $('#p-name').focus();
+}
+async function saveProject(t) {
+  const name = $('#p-name').value.trim();
+  if (!name) { $('#p-name').focus(); toast('Project name is required', true); return; }
+  const data = {
+    name, description: $('#p-desc').value.trim(), status: $('#p-status').value, leadId: $('#p-lead').value || null,
+    targetDate: $('#p-target').value || null, color: $('input[name="p-color"]:checked')?.value || PROJECT_COLORS[0],
+  };
+  const id = t.dataset.id;
+  closeModal();
+  const r = await mutate(() => (id ? api.update('projects', id, data) : api.create('projects', data)), id ? 'Project updated' : 'Project created');
+  if (r && !id) location.hash = '#/projects/' + r.id;
+}
+
+// ---------- command palette ----------
+function openPalette() {
+  closeMenu();
+  openModal(`<div class="pal-input-wrap">${I.search}<input id="pal-input" placeholder="Type a command or search issues…" autocomplete="off"></div>
+    <div class="pal-list" id="pal-list"></div>
+    <div class="pal-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> to navigate</span><span><kbd>Enter</kbd> to select</span><span><kbd>Esc</kbd> to close</span></div>`, 'modal-pal');
+  S.pal = { active: 0, items: [] };
+  drawPalette();
+  $('#pal-input').focus();
+}
+function paletteItems(q) {
+  const ql = q.trim().toLowerCase();
+  const go = (label, hash, icon) => ({ label, icon, group: 'Navigate', run: () => { location.hash = hash; } });
+  const cmds = [
+    { label: 'Create new issue', icon: I.plus, group: 'Actions', hint: 'C', run: () => openNewIssue() },
+    { label: 'Create new project', icon: I.projects, group: 'Actions', run: () => openProjectModal() },
+    { label: 'Switch theme', icon: themeIcon(), group: 'Actions', run: () => cycleTheme() },
+    go('Go to Overview', '#/overview', I.home), go('Go to My issues', '#/my-issues', I.me), go('Go to Issues', '#/issues', I.issues),
+    go('Go to Projects', '#/projects', I.projects), go('Go to Settings', '#/settings', I.settings),
+  ].filter((x) => !ql || x.label.toLowerCase().includes(ql));
+  const issues = S.db.issues
+    .filter((i) => !ql || i.title.toLowerCase().includes(ql) || issueKey(i).toLowerCase().includes(ql))
+    .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, ql ? 12 : 5)
+    .map((i) => ({ label: i.title, key: issueKey(i), icon: statusIcon(i.status), group: ql ? 'Issues' : 'Recent issues', run: () => { location.hash = '#/issue/' + issueKey(i); } }));
+  const projects = ql ? S.db.projects.filter((p) => p.name.toLowerCase().includes(ql)).map((p) => ({ label: p.name, icon: dot(p.color), group: 'Projects', run: () => { location.hash = '#/projects/' + p.id; } })) : [];
+  return [...cmds, ...issues, ...projects];
+}
+function drawPalette() {
+  const items = paletteItems($('#pal-input').value);
+  S.pal.items = items;
+  S.pal.active = Math.min(S.pal.active, Math.max(items.length - 1, 0));
+  let g = '';
+  $('#pal-list').innerHTML = items.length ? items.map((it, ix) => {
+    const head = it.group !== g ? `<div class="pal-group">${esc((g = it.group))}</div>` : '';
+    return `${head}<div class="pal-item ${ix === S.pal.active ? 'active' : ''}" data-pal="${ix}"><span class="mi-icon">${it.icon}</span>${it.key ? `<span class="key">${it.key}</span>` : ''}<span class="pal-label">${esc(it.label)}</span>${it.hint ? `<kbd>${it.hint}</kbd>` : ''}</div>`;
+  }).join('') : `<div class="menu-empty">No results</div>`;
+  $('.pal-item.active')?.scrollIntoView({ block: 'nearest' });
+}
+function runPalette(ix) { const it = S.pal?.items[ix]; if (!it) return; closeModal(); it.run(); }
+
+// ---------- overview ----------
+function overviewPage() {
+  const all = S.db.issues, open = all.filter(isOpen);
+  const doneWeek = all.filter((i) => i.status === 'done' && i.updatedAt >= Date.now() - 7 * DAY).length;
+  const overdue = open.filter((i) => isOverdue(i.dueDate)).length;
+  const mine = open.filter((i) => i.assigneeId === me()).sort(cmpIssues).slice(0, 6);
+  const recent = [...S.db.comments].sort((a, b) => b.createdAt - a.createdAt).slice(0, 8);
+  const h = new Date().getHours();
+  const greet = h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+  const first = (member(me())?.name || '').split(' ')[0];
+  const stat = (label, value, href, warn) => `<a class="stat" href="${href}"><div class="stat-label">${label}</div><div class="stat-value ${warn && value ? 'warn' : ''}">${value}</div></a>`;
+  const recentItem = (c) => {
+    const i = byId('issues', c.issueId); if (!i) return '';
+    const link = `<a href="#/issue/${issueKey(i)}"><b>${issueKey(i)}</b> ${esc(i.title)}</a>`;
+    const what = c.kind === 'activity' ? `${activityText(c)} on ${link}` : `commented on ${link}`;
+    return `<div class="feed-item">${avatar(c.authorId, 'xs')}<span><b>${esc(member(c.authorId)?.name || 'Someone')}</b> ${what}</span><span class="when">${relTime(c.createdAt)}</span></div>`;
+  };
+  return `
+  <header class="page-head"><div class="page-head-row">${navToggle()}
+    <div><h1 class="page-title hero">${greet}${first ? ', ' + esc(first) : ''}</h1><p class="page-sub">Here's what's happening in ${esc(S.db.meta.workspace)}.</p></div>
+    <span class="spacer"></span><button class="btn primary" data-act="new-issue">${I.plus}<span class="btn-t">New issue</span></button>
+  </div></header>
+  <div class="overview">
+    <div class="stats">
+      ${stat('Open issues', open.length, '#/issues')}
+      ${stat('In progress', all.filter((i) => i.status === 'in_progress').length, '#/issues')}
+      ${stat('Completed this week', doneWeek, '#/issues')}
+      ${stat('Overdue', overdue, '#/issues', true)}
+    </div>
+    <div class="ov-grid">
+      <section class="card"><div class="card-head"><h2>Assigned to you</h2><a class="link" href="#/my-issues">View all</a></div>
+        ${mine.length ? `<div class="mini-list">${mine.map((i) => issueRow(i, true)).join('')}</div>` : `<div class="empty-sm">Nothing assigned to you. Nice.</div>`}</section>
+      <section class="card"><div class="card-head"><h2>Projects</h2><a class="link" href="#/projects">View all</a></div>
+        <div class="mini-proj">${S.db.projects.filter((p) => p.status !== 'completed').map((p) => { const st = projStats(p.id); return `<a href="#/projects/${p.id}"><span class="pname">${dot(p.color)}${esc(p.name)}</span><span class="progress"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.pct}%</span></a>`; }).join('') || `<div class="empty-sm">No active projects.</div>`}</div></section>
+      <section class="card span2"><div class="card-head"><h2>Recent activity</h2></div>
+        <div class="feed">${recent.map(recentItem).join('') || `<div class="empty-sm">No activity yet.</div>`}</div></section>
+    </div>
+  </div>`;
+}
+
+// ---------- projects ----------
+function projectsPage() {
+  const rows = S.db.projects.map((p) => {
+    const st = projStats(p.id);
+    return `<a class="prow" href="#/projects/${p.id}">
+      <span class="pname">${dot(p.color)}${esc(p.name)}</span>
+      <span>${pstatusChip(p.status)}</span>
+      <span class="lead">${avatar(p.leadId, 'xs')}${esc(member(p.leadId)?.name || 'No lead')}</span>
+      <span class="muted">${p.targetDate ? fmtDue(p.targetDate) : '—'}</span>
+      <span class="progress"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.done}/${st.total}</span>
+    </a>`;
+  }).join('');
+  return `
+  <header class="page-head"><div class="page-head-row">${navToggle()}
+    <div><h1 class="page-title">Projects</h1><p class="page-sub">Group issues into larger pieces of work with a target date.</p></div>
+    <span class="spacer"></span><button class="btn primary" data-act="new-project">${I.plus}<span class="btn-t">New project</span></button>
+  </div><div class="filters" style="padding:8px 0 0;border:0"></div></header>
+  <div class="ptable">
+    ${S.db.projects.length ? `<div class="prow head"><span>Name</span><span>Status</span><span>Lead</span><span>Target</span><span>Progress</span></div>${rows}`
+      : `<div class="empty"><h3>No projects yet</h3><p>Projects group related issues together.</p><button class="btn primary" data-act="new-project">${I.plus} New project</button></div>`}
+  </div>`;
+}
+function projectPage(id) {
+  const p = byId('projects', id);
+  if (!p) return notFound('Project not found');
+  const st = projStats(p.id);
+  const extra = `<div class="proj-strip">${pstatusChip(p.status)}
+    <span class="ps-item">${avatar(p.leadId, 'xs')}${esc(member(p.leadId)?.name || 'No lead')}</span>
+    <span class="ps-item">${I.cal}${p.targetDate ? fmtDue(p.targetDate) : 'No target date'}</span>
+    <span class="ps-item"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.done}/${st.total} done · ${st.pct}%</span>
+    <span class="spacer"></span><button class="btn ghost sm" data-act="edit-project" data-id="${p.id}">${I.edit} Edit project</button></div>`;
+  return issuesPage({
+    key: 'project:' + p.id, title: p.name, subtitle: esc(p.description || ''), base: (i) => i.projectId === p.id,
+    defaults: { projectId: p.id }, headerExtra: extra, crumbs: `<a href="#/projects">Projects</a>${I.chevR}`, titleIcon: dot(p.color),
+  });
+}
+
+// ---------- settings ----------
+function settingsPage() {
+  const m = S.db.meta;
+  const openCount = (id) => S.db.issues.filter((i) => i.assigneeId === id && isOpen(i)).length;
+  const useCount = (id) => S.db.issues.filter((i) => (i.labelIds || []).includes(id)).length;
+  return `
+  <header class="page-head"><div class="page-head-row">${navToggle()}
+    <div><h1 class="page-title">Settings</h1><p class="page-sub">Manage your workspace, people and labels.</p></div></div>
+    <div class="filters" style="padding:8px 0 0;border:0"></div></header>
+  <div class="settings">
+    <section class="card"><h2>Workspace</h2><p>Changes save automatically.</p>
+      <div class="form-row">
+        <label>Workspace name<input data-meta="workspace" value="${esc(m.workspace)}"></label>
+        <label>Issue ID prefix<input data-meta="teamKey" value="${esc(m.teamKey)}" maxlength="5"></label>
+        <label>You are<select data-meta="currentUserId">${S.db.members.map((x) => `<option value="${x.id}" ${x.id === m.currentUserId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
+      </div></section>
+    <section class="card"><h2>Members</h2><p>People who can be assigned issues. Click a name to rename.</p>
+      <div>${S.db.members.map((x) => `<div class="list-row">${avatar(x.id, 'sm')}<input class="inline" data-member="${x.id}" value="${esc(x.name)}"><span class="muted">${openCount(x.id)} open</span>
+        ${x.id !== m.currentUserId ? `<button class="ib sm" data-act="delete-member" data-id="${x.id}" title="Remove member">${I.trash}</button>` : '<span style="width:22px"></span>'}</div>`).join('')}</div>
+      <div class="add-row"><input type="text" id="new-member" placeholder="Full name"><button class="btn" data-act="add-member">${I.plus} Add member</button></div></section>
+    <section class="card"><h2>Labels</h2><p>Use labels to categorise issues.</p>
+      <div>${S.db.labels.map((l) => `<div class="list-row">${dot(l.color)}<span style="flex:1">${esc(l.name)}</span><span class="muted">${useCount(l.id)} issues</span><button class="ib sm" data-act="delete-label" data-id="${l.id}" title="Delete label">${I.trash}</button></div>`).join('')}</div>
+      <div class="add-row"><input type="color" id="new-label-color" value="#8e6fd8" title="Label color"><input type="text" id="new-label" placeholder="Label name"><button class="btn" data-act="add-label">${I.plus} Add label</button></div></section>
+    <section class="card"><h2>Appearance</h2><p>Choose how Tracklane looks on this device.</p>
+      <div class="seg">${[['system', I.monitor, 'System'], ['light', I.sun, 'Light'], ['dark', I.moon, 'Dark']].map(([k, ic, n]) => `<button class="${S.theme === k ? 'on' : ''}" data-act="theme" data-theme="${k}">${ic}${n}</button>`).join('')}</div></section>
+    <section class="card"><h2>Data</h2><p>Everything is stored on this computer in <code>data/db.json</code>. Download a copy to back it up.</p>
+      <a class="btn" href="/api/state" download="tracklane-backup.json">Download backup</a></section>
+  </div>`;
+}
+
+// ---------- actions ----------
+const actions = {
+  view: (t) => { S.view = t.dataset.view; store('tl-view', S.view); render(); },
+  'new-issue': (t) => openNewIssue(t.dataset.status ? { status: t.dataset.status } : {}),
+  filter: (t) => {
+    const F = FILTERS.find((x) => x.key === t.dataset.key);
+    openMenu(t, { multi: true, items: F.items(), selected: S.filters[F.key], onPick: (v) => { S.filters[F.key] = v; refreshIssues(); } });
+  },
+  'clear-filters': () => { S.filters = emptyFilters(); refreshIssues(); },
+  'toggle-group': (t) => { S.collapsed[t.dataset.status] = !S.collapsed[t.dataset.status]; refreshIssues(false); },
+  'close-modal': () => closeModal(),
+  'create-issue': () => createIssue(),
+  comment: async (t) => {
+    const ta = $('#f-comment'); const body = ta.value.trim();
+    if (!body) { ta.focus(); return; }
+    await mutate(() => api.create('comments', { kind: 'comment', issueId: t.dataset.id, body, authorId: me() }));
+  },
+  'delete-comment': (t) => { if (confirm('Delete this comment?')) mutate(() => api.remove('comments', t.dataset.id), 'Comment deleted'); },
+  'delete-issue': async (t) => {
+    const i = byId('issues', t.dataset.id);
+    if (!i || !confirm(`Delete ${issueKey(i)} "${i.title}"? This can't be undone.`)) return;
+    const ok = await mutate(() => api.remove('issues', i.id), `Deleted ${issueKey(i)}`);
+    if (ok) location.hash = '#/issues';
+  },
+  'copy-link': () => navigator.clipboard?.writeText(location.href).then(() => toast('Link copied')),
+  palette: () => openPalette(),
+  'toggle-nav': () => { S.navOpen = !S.navOpen; render(); },
+  'close-nav': () => { S.navOpen = false; render(); },
+  theme: (t) => setTheme(t.dataset.theme),
+  'cycle-theme': () => cycleTheme(),
+  'new-project': () => openProjectModal(),
+  'edit-project': (t) => openProjectModal(byId('projects', t.dataset.id)),
+  'save-project': (t) => saveProject(t),
+  'delete-project': async (t) => {
+    const p = byId('projects', t.dataset.id);
+    if (!p || !confirm(`Delete project "${p.name}"? Its issues will be kept but unlinked.`)) return;
+    closeModal();
+    const ok = await mutate(() => api.remove('projects', p.id), 'Project deleted');
+    if (ok) location.hash = '#/projects';
+  },
+  'add-member': () => {
+    const el = $('#new-member'); const name = el.value.trim();
+    if (!name) { el.focus(); return; }
+    mutate(() => api.create('members', { name, color: MEMBER_COLORS[S.db.members.length % MEMBER_COLORS.length] }), `Added ${name}`);
+  },
+  'delete-member': (t) => { const m = member(t.dataset.id); if (m && confirm(`Remove ${m.name}? Their issues become unassigned.`)) mutate(() => api.remove('members', m.id), 'Member removed'); },
+  'add-label': () => {
+    const el = $('#new-label'); const name = el.value.trim();
+    if (!name) { el.focus(); return; }
+    mutate(() => api.create('labels', { name, color: $('#new-label-color').value }), `Added label ${name}`);
+  },
+  'delete-label': (t) => { const l = byId('labels', t.dataset.id); if (l && confirm(`Delete label "${l.name}"?`)) mutate(() => api.remove('labels', l.id), 'Label deleted'); },
+};
+
+// ---------- global events ----------
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('[data-act],[data-menu],[data-open],[data-pal]');
+  if (!t) return;
+  if (t.dataset.pal !== undefined) return runPalette(+t.dataset.pal);
+  if (t.dataset.menu) { e.preventDefault(); e.stopPropagation(); return openPropMenu(t, t.dataset.menu, t.dataset.id); }
+  if (t.dataset.act) { e.preventDefault(); return actions[t.dataset.act]?.(t, e); }
+  if (t.dataset.open) { const i = byId('issues', t.dataset.open); if (i) location.hash = '#/issue/' + issueKey(i); }
+});
+
+document.addEventListener('keydown', (e) => {
+  const tg = e.target;
+  const typing = tg.closest?.('input,textarea,select,[contenteditable]');
+  const mod = e.ctrlKey || e.metaKey;
+
+  if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); S.modal?.classList.contains('modal-pal') ? closeModal() : openPalette(); return; }
+
+  if (tg.id === 'pal-input') {
+    const n = S.pal.items.length;
+    if (e.key === 'ArrowDown' && n) { e.preventDefault(); S.pal.active = (S.pal.active + 1) % n; drawPalette(); return; }
+    if (e.key === 'ArrowUp' && n) { e.preventDefault(); S.pal.active = (S.pal.active - 1 + n) % n; drawPalette(); return; }
+    if (e.key === 'Enter') { e.preventDefault(); runPalette(S.pal.active); return; }
+  }
+  if (e.key === 'Escape') {
+    if (S.menu) closeMenu(); else if (S.modal) closeModal(); else if (S.navOpen) { S.navOpen = false; render(); } else if (typing) tg.blur();
+    return;
+  }
+  if (mod && e.key === 'Enter') {
+    if (S.modal?.classList.contains('modal-issue')) { e.preventDefault(); createIssue(); }
+    else if (S.modal?.classList.contains('modal-form')) { e.preventDefault(); $('[data-act="save-project"]')?.click(); }
+    else if (tg.id === 'f-comment') { e.preventDefault(); $('[data-act="comment"]')?.click(); }
+    return;
+  }
+  if (tg.id === 'f-title' && e.key === 'Enter') { e.preventDefault(); tg.blur(); return; }
+  if (tg.id === 'd-title' && e.key === 'Enter') { e.preventDefault(); $('#d-desc').focus(); return; }
+  if (tg.id === 'new-member' && e.key === 'Enter') { e.preventDefault(); actions['add-member'](); return; }
+  if (tg.id === 'new-label' && e.key === 'Enter') { e.preventDefault(); actions['add-label'](); return; }
+
+  if (typing || mod || e.altKey || S.modal) return;
+  if (e.key === 'c') { e.preventDefault(); openNewIssue(); }
+  else if (e.key === '/') { const s = $('#issue-search'); if (s) { e.preventDefault(); s.focus(); } }
+});
+
+document.addEventListener('input', (e) => {
+  const t = e.target;
+  if (t.id === 'issue-search') { S.filters.q = t.value; refreshIssues(false); }
+  else if (t.id === 'f-title') autosize(t);
+  else if (t.id === 'f-desc') { autosize(t); debounce('desc', 700, () => saveQuiet(t.dataset.id, { description: t.value })); }
+  else if (t.id === 'pal-input') { S.pal.active = 0; drawPalette(); }
+});
+
+document.addEventListener('focusout', (e) => {
+  const t = e.target;
+  if (t.id === 'f-title') {
+    const i = byId('issues', t.dataset.id); const v = t.value.trim();
+    if (!i) return;
+    if (!v) { t.value = i.title; autosize(t); return; }
+    if (v !== i.title) saveQuiet(i.id, { title: v }).then(() => { document.title = `${issueKey(i)} ${v} · Tracklane`; });
+  } else if (t.id === 'f-desc') {
+    const i = byId('issues', t.dataset.id);
+    if (i && t.value !== (i.description || '')) { clearTimeout(timers.desc); saveQuiet(i.id, { description: t.value }); }
+  }
+});
+
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.classList.contains('prop-date')) mutate(() => api.update('issues', t.dataset.id, { dueDate: t.value || null }));
+  else if (t.id === 'd-due') S.draft.dueDate = t.value || null;
+  else if (t.dataset.member) { const v = t.value.trim(); if (v) mutate(() => api.update('members', t.dataset.member, { name: v }), 'Saved'); }
+  else if (t.dataset.meta) {
+    let v = t.value.trim();
+    if (t.dataset.meta === 'teamKey') v = v.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!v) { render(); return; }
+    mutate(() => api.meta({ [t.dataset.meta]: v }), 'Saved');
+  }
+});
+
+// Board drag & drop
+document.addEventListener('dragstart', (e) => {
+  const c = e.target.closest?.('.card-i'); if (!c) return;
+  e.dataTransfer.setData('text/plain', c.dataset.open); e.dataTransfer.effectAllowed = 'move';
+  c.classList.add('dragging');
+});
+document.addEventListener('dragend', () => { $$('.dragging').forEach((x) => x.classList.remove('dragging')); $$('.col.over').forEach((x) => x.classList.remove('over')); });
+document.addEventListener('dragover', (e) => {
+  const col = e.target.closest?.('.col'); if (!col) return;
+  e.preventDefault();
+  $$('.col.over').forEach((x) => x !== col && x.classList.remove('over'));
+  col.classList.add('over');
+});
+document.addEventListener('drop', (e) => {
+  const col = e.target.closest?.('.col'); if (!col) return;
+  e.preventDefault();
+  const i = byId('issues', e.dataTransfer.getData('text/plain'));
+  if (i && i.status !== col.dataset.status) mutate(() => api.update('issues', i.id, { status: col.dataset.status }), `${issueKey(i)} → ${STATUS_MAP[col.dataset.status].name}`);
+});
+
+// ---------- boot ----------
+(async function init() {
+  applyTheme();
+  try { S.db = await api.state(); }
+  catch (e) {
+    $('#app').innerHTML = `<div class="boot"><div><h2 style="font-family:var(--serif);font-weight:500">Can't reach the Tracklane server</h2><p class="muted">Start it by double-clicking <code>start.cmd</code>, then reload this page.</p></div></div>`;
+    return;
+  }
+  if (!location.hash) history.replaceState(null, '', '#/overview');
+  render();
+})();
