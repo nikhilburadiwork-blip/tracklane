@@ -78,13 +78,22 @@ $env:TRACKLANE_CONNECTION_STRING = "Server=localhost;Database=Tracklane;User Id=
 ### Backups
 
 - **Settings → Download backup** saves a JSON copy of everything.
-- For a full database backup, run:
+- **Full database backup:** run `scripts\backup.ps1`. It writes a `.bak` file, checks it with
+  `RESTORE VERIFYONLY`, keeps the newest 14 and logs each run to `backup.log`:
 
   ```powershell
-  sqlcmd -S localhost -E -Q "BACKUP DATABASE Tracklane TO DISK='C:\Backups\Tracklane.bak'"
+  pwsh -File scripts\backup.ps1                                   # to C:\Users\Public\Documents\Tracklane Backups
+  pwsh -File scripts\backup.ps1 -Keep 30 -CopyTo "D:\Backups\Tracklane"
   ```
 
-  The folder must exist and the SQL Server service account must be able to write to it.
+  The SQL Server service account writes the file, so `-Folder` must be a folder that account can
+  write to. The default folder works without changing permissions. Use `-CopyTo` to keep a second
+  copy on another drive or a synced folder.
+- **Nightly backups:** `pwsh -File scripts\register-backup-task.ps1` adds a Windows scheduled task
+  (daily at 21:00, or `-At 23:30`). It runs as you while you're signed in, and catches up at the next
+  start-up if the PC was off. Remove it with `-Remove`.
+- **Restore:** stop the server, then run
+  `sqlcmd -S localhost -E -Q "RESTORE DATABASE Tracklane FROM DISK='<file>.bak' WITH REPLACE"`.
 
 To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane"` and restart the server.
 
@@ -120,13 +129,16 @@ To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane
 | **Localhost only** | Other devices can't open it. | Run behind IIS or a reverse proxy with HTTPS, and add login first. |
 | **Last write wins** | If two tabs edit the same issue, the later save replaces the earlier one. | Compare `updatedAt` on save (optimistic concurrency) and warn on conflict. |
 | **Schema changes are manual** | Tables are only created, never altered. | Add versioned migration scripts (a `SchemaVersion` table, or a tool like DbUp or Flyway). |
-| **Backups aren't automatic** | A disk failure loses data. | Schedule `BACKUP DATABASE` with Task Scheduler or SQL Agent, and keep copies off this PC. |
+| **Backups need scheduling** | Without the scheduled task, a disk failure loses data. | Run `scripts\register-backup-task.ps1`, and use `-CopyTo` to keep copies off this PC. |
 
 ## Project layout
 
 ```
 server.ps1        PowerShell HTTP server + JSON REST API (SQL Server storage)
 start.cmd         double-click launcher
+scripts/
+  backup.ps1                 verified .bak backup with rotation
+  register-backup-task.ps1   nightly backup as a Windows scheduled task
 seed.json         sample data loaded into an empty database
 public/
   index.html      app shell

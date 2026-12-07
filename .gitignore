@@ -1,3 +1,6 @@
 # Local app data (recreated from seed.json on first run)
 data/
 *.tmp
+
+# AI assistant work, parked until the other tasks are done (TRK-30)
+ai/

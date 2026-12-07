@@ -380,6 +380,95 @@ function Send-Static($ctx, [string]$path) {
   Send-Bytes $ctx 200 ([IO.File]::ReadAllBytes($full)) $type
 }
 
+# ---------- resource operations ----------
+# Shared by the HTTP API routes. Returns @{ Status; Body }.
+function New-Result([int]$Status, $Body) { [pscustomobject]@{ Status = $Status; Body = $Body } }
+
+function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
+  if (-not $Schema.Contains($col)) { return New-Result 404 @{ error = "Unknown resource '$col'" } }
+  if ($null -eq $Body) { $Body = @{} }
+
+  if (-not $id) {
+    if ($Method -eq 'GET') { return New-Result 200 (Get-Items $col) }
+    if ($Method -ne 'POST') { return New-Result 405 @{ error = 'Method not allowed' } }
+
+    $item = $Body
+    $now = Get-Now
+    $item['id'] = New-Id $col.Substring(0, 1)
+    $item['createdAt'] = $now
+    $item['updatedAt'] = $now
+    if ($col -eq 'issues') {
+      if ([string]::IsNullOrWhiteSpace([string]$item['title'])) { return New-Result 400 @{ error = 'Title is required' } }
+      if (-not $item['status']) { $item['status'] = 'todo' }
+      if ($null -eq $item['priority']) { $item['priority'] = 0 }
+      if (-not $item['creatorId']) { $item['creatorId'] = (Get-Meta)['currentUserId'] }
+    }
+    if ($col -eq 'comments') {
+      if (-not $item['kind']) { $item['kind'] = 'comment' }
+      if (-not $item['authorId']) { $item['authorId'] = (Get-Meta)['currentUserId'] }
+    }
+    if ($col -in @('members', 'labels', 'projects') -and [string]::IsNullOrWhiteSpace([string]$item['name'])) {
+      return New-Result 400 @{ error = 'Name is required' }
+    }
+    Use-Tx {
+      if ($col -eq 'issues') {
+        # Atomically take the next issue number
+        $item['number'] = [int](Invoke-Sql "UPDATE dbo.Meta SET [Value] = CAST(CAST([Value] AS int) + 1 AS nvarchar(50)) OUTPUT CAST(deleted.[Value] AS int) WHERE [Key] = 'nextIssueNumber'" -Scalar)
+      }
+      Add-Item $col $item
+    } | Out-Null
+    return New-Result 201 (Get-Item $col $item['id'])
+  }
+
+  $cur = Get-Item $col $id
+  if (-not $cur) { return New-Result 404 @{ error = 'Not found' } }
+
+  if ($Method -eq 'GET') { return New-Result 200 $cur }
+
+  if ($Method -eq 'PATCH') {
+    $b = $Body
+    if ($col -eq 'issues' -and $b.Contains('title') -and [string]::IsNullOrWhiteSpace([string]$b['title'])) {
+      return New-Result 400 @{ error = 'Title is required' }
+    }
+    $now = Get-Now
+    Use-Tx {
+      if ($col -eq 'issues') {
+        $me = (Get-Meta)['currentUserId']
+        foreach ($k in $Tracked) {
+          if ($b.Contains($k) -and "$($cur[$k])" -ne "$($b[$k])") {
+            Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $id; field = $k; from = $cur[$k]; to = $b[$k]; authorId = $me; createdAt = $now; updatedAt = $now }
+          }
+        }
+      }
+      Update-Item $col $id $b $now
+    } | Out-Null
+    return New-Result 200 (Get-Item $col $id)
+  }
+
+  if ($Method -eq 'DELETE') {
+    if ($col -eq 'members' -and $id -eq (Get-Meta)['currentUserId']) {
+      return New-Result 400 @{ error = "You can't remove the current user" }
+    }
+    Use-Tx {
+      if ($col -eq 'projects') { Invoke-Sql 'UPDATE dbo.Issues SET ProjectId = NULL WHERE ProjectId = @Id' @{ Id = $id } -NonQuery }
+      if ($col -eq 'members') {
+        foreach ($sql in @(
+            'UPDATE dbo.Issues SET AssigneeId = NULL WHERE AssigneeId = @Id',
+            'UPDATE dbo.Issues SET CreatorId = NULL WHERE CreatorId = @Id',
+            'UPDATE dbo.Projects SET LeadId = NULL WHERE LeadId = @Id',
+            'UPDATE dbo.Comments SET AuthorId = NULL WHERE AuthorId = @Id')) {
+          Invoke-Sql $sql @{ Id = $id } -NonQuery
+        }
+      }
+      # Issue comments and label links are removed by ON DELETE CASCADE
+      Invoke-Sql "DELETE FROM dbo.$($Schema[$col].Table) WHERE Id = @Id" @{ Id = $id } -NonQuery
+    } | Out-Null
+    return New-Result 204 $null
+  }
+
+  return New-Result 405 @{ error = 'Method not allowed' }
+}
+
 # ---------- API ----------
 #   GET    /api/health           database connection info
 #   GET    /api/state            whole workspace
@@ -407,90 +496,12 @@ function Invoke-Api($ctx, [string[]]$parts) {
     Use-Tx { foreach ($k in @($b.Keys)) { if ($k -in $MetaKeys) { Set-Meta $k $b[$k] } } } | Out-Null
     return Send-Json $ctx 200 (Get-Meta)
   }
+  if ($parts.Count -gt 3) { return Send-Json $ctx 404 @{ error = 'Not found' } }
 
-  $col = $parts[1]
-  if (-not $Schema.Contains($col)) { return Send-Json $ctx 404 @{ error = "Unknown resource '$col'" } }
-
-  if ($parts.Count -eq 2) {
-    if ($method -eq 'GET') { return Send-Json $ctx 200 (Get-Items $col) }
-    if ($method -ne 'POST') { return Send-Json $ctx 405 @{ error = 'Method not allowed' } }
-
-    $item = Read-Body $req
-    $now = Get-Now
-    $item['id'] = New-Id $col.Substring(0, 1)
-    $item['createdAt'] = $now
-    $item['updatedAt'] = $now
-    if ($col -eq 'issues') {
-      if ([string]::IsNullOrWhiteSpace([string]$item['title'])) { return Send-Json $ctx 400 @{ error = 'Title is required' } }
-      if (-not $item['status']) { $item['status'] = 'todo' }
-      if ($null -eq $item['priority']) { $item['priority'] = 0 }
-      if (-not $item['creatorId']) { $item['creatorId'] = (Get-Meta)['currentUserId'] }
-    }
-    if ($col -eq 'comments') {
-      if (-not $item['kind']) { $item['kind'] = 'comment' }
-      if (-not $item['authorId']) { $item['authorId'] = (Get-Meta)['currentUserId'] }
-    }
-    if ($col -in @('members', 'labels', 'projects') -and [string]::IsNullOrWhiteSpace([string]$item['name'])) {
-      return Send-Json $ctx 400 @{ error = 'Name is required' }
-    }
-    Use-Tx {
-      if ($col -eq 'issues') {
-        # Atomically take the next issue number
-        $item['number'] = [int](Invoke-Sql "UPDATE dbo.Meta SET [Value] = CAST(CAST([Value] AS int) + 1 AS nvarchar(50)) OUTPUT CAST(deleted.[Value] AS int) WHERE [Key] = 'nextIssueNumber'" -Scalar)
-      }
-      Add-Item $col $item
-    } | Out-Null
-    return Send-Json $ctx 201 (Get-Item $col $item['id'])
-  }
-
-  $id = $parts[2]
-  $cur = Get-Item $col $id
-  if (-not $cur) { return Send-Json $ctx 404 @{ error = 'Not found' } }
-
-  if ($method -eq 'GET') { return Send-Json $ctx 200 $cur }
-
-  if ($method -eq 'PATCH') {
-    $b = Read-Body $req
-    if ($col -eq 'issues' -and $b.Contains('title') -and [string]::IsNullOrWhiteSpace([string]$b['title'])) {
-      return Send-Json $ctx 400 @{ error = 'Title is required' }
-    }
-    $now = Get-Now
-    Use-Tx {
-      if ($col -eq 'issues') {
-        $me = (Get-Meta)['currentUserId']
-        foreach ($k in $Tracked) {
-          if ($b.Contains($k) -and "$($cur[$k])" -ne "$($b[$k])") {
-            Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $id; field = $k; from = $cur[$k]; to = $b[$k]; authorId = $me; createdAt = $now; updatedAt = $now }
-          }
-        }
-      }
-      Update-Item $col $id $b $now
-    } | Out-Null
-    return Send-Json $ctx 200 (Get-Item $col $id)
-  }
-
-  if ($method -eq 'DELETE') {
-    if ($col -eq 'members' -and $id -eq (Get-Meta)['currentUserId']) {
-      return Send-Json $ctx 400 @{ error = "You can't remove the current user" }
-    }
-    Use-Tx {
-      if ($col -eq 'projects') { Invoke-Sql 'UPDATE dbo.Issues SET ProjectId = NULL WHERE ProjectId = @Id' @{ Id = $id } -NonQuery }
-      if ($col -eq 'members') {
-        foreach ($sql in @(
-            'UPDATE dbo.Issues SET AssigneeId = NULL WHERE AssigneeId = @Id',
-            'UPDATE dbo.Issues SET CreatorId = NULL WHERE CreatorId = @Id',
-            'UPDATE dbo.Projects SET LeadId = NULL WHERE LeadId = @Id',
-            'UPDATE dbo.Comments SET AuthorId = NULL WHERE AuthorId = @Id')) {
-          Invoke-Sql $sql @{ Id = $id } -NonQuery
-        }
-      }
-      # Issue comments and label links are removed by ON DELETE CASCADE
-      Invoke-Sql "DELETE FROM dbo.$($Schema[$col].Table) WHERE Id = @Id" @{ Id = $id } -NonQuery
-    } | Out-Null
-    return Send-Bytes $ctx 204 ([byte[]]@()) $null
-  }
-
-  return Send-Json $ctx 405 @{ error = 'Method not allowed' }
+  $body = if ($method -in 'POST', 'PATCH') { Read-Body $req }
+  $r = Invoke-Resource $method $parts[1] $(if ($parts.Count -eq 3) { $parts[2] }) $body
+  if ($r.Status -eq 204) { return Send-Bytes $ctx 204 ([byte[]]@()) $null }
+  return Send-Json $ctx $r.Status $r.Body
 }
 
 # ---------- startup ----------
