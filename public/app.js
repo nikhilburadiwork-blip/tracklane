@@ -154,18 +154,43 @@ async function mutate(fn, okMsg) {
     return null;
   }
 }
-/** Ask the server which database it is using; shown as a badge in the sidebar. */
+/** Ask the server which database it is using; shown as a badge in the sidebar
+ *  and as a banner while the database (or the Tracklane server) is unreachable. */
 async function refreshHealth() {
   const before = JSON.stringify(S.health);
-  try { S.health = await api.call('GET', '/api/health'); } catch (e) { S.health = { ok: false }; }
+  const wasDown = S.health && !S.health.ok;
+  try { S.health = await api.call('GET', '/api/health'); }
+  catch (e) { S.health = { ok: false, serverDown: e instanceof TypeError }; } // TypeError = no response at all
+  showOffline(S.health);
+  if (S.health.ok && wasDown) {
+    // Back online: reload so the screen matches what is really saved.
+    try { S.db = await api.state(); toast('Reconnected to the database'); } catch (e) {}
+  }
   if (JSON.stringify(S.health) !== before && S.db) render();
+}
+/** Keep checking: every 15 s normally, every 5 s while offline so recovery shows up quickly. */
+function watchHealth() {
+  setTimeout(async () => { await refreshHealth(); watchHealth(); }, S.health && !S.health.ok ? 5000 : 15000);
+}
+function showOffline(h) {
+  let b = $('#offline');
+  if (!b) {
+    b = document.createElement('div');
+    b.id = 'offline'; b.className = 'offline-banner'; b.setAttribute('role', 'alert'); b.hidden = true;
+    document.body.prepend(b);
+  }
+  b.hidden = !!h?.ok;
+  if (!h?.ok) {
+    b.innerHTML = `${I.alert}<span><b>${h?.serverDown ? "Can't reach the Tracklane server." : "Can't reach the database."}</b>
+      Changes won't be saved until it's back. Retrying automatically…</span>`;
+  }
 }
 /** Save without re-rendering (used while the user is typing). */
 async function saveQuiet(id, patch) {
   try {
     const r = await api.update('issues', id, patch);
     const i = byId('issues', id); if (i) Object.assign(i, r);
-  } catch (e) { toast('Error: ' + e.message, true); }
+  } catch (e) { toast('Error: ' + e.message, true); refreshHealth(); }
 }
 const timers = {};
 const debounce = (key, ms, fn) => { clearTimeout(timers[key]); timers[key] = setTimeout(fn, ms); };
@@ -954,10 +979,13 @@ document.addEventListener('drop', (e) => {
   catch (e) {
     $('#app').innerHTML = `<div class="boot"><div><h2 style="font-family:var(--serif);font-weight:500">Can't load Tracklane</h2>
       <p class="muted">${esc(e.message)}</p>
-      <p class="muted">Make sure <code>start.cmd</code> is running and the SQL Server service is started, then reload this page.</p></div></div>`;
+      <p class="muted">Make sure <code>start.cmd</code> is running and the SQL Server service is started.</p>
+      <p class="muted">Retrying automatically every 5 seconds…</p></div></div>`;
+    setTimeout(init, 5000);
     return;
   }
   if (!location.hash) history.replaceState(null, '', '#/overview');
   render();
-  refreshHealth();
+  await refreshHealth();
+  watchHealth();
 })();

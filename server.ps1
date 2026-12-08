@@ -129,11 +129,38 @@ $script:tx = $null
 function Open-Db {
   if ($script:conn) { try { $script:conn.Dispose() } catch { } }
   $script:conn = [System.Data.SqlClient.SqlConnection]::new($ConnStr)
-  $script:conn.Open()
+  try { $script:conn.Open() }
+  catch {
+    # After a failed login the pool replays the same error for up to a minute
+    # ("blocking period"); clear it so the next retry really tries again.
+    [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+    $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
+    throw $e.Message
+  }
 }
 
+# Makes sure the connection is usable before each API request. A connection can
+# still say "Open" after SQL Server restarts, so ping it; if the ping fails,
+# throw away the dead pooled connections and reconnect. Pinging first (instead
+# of retrying the request) means a write is never sent twice.
 function Confirm-Db {
-  if (-not $script:conn -or $script:conn.State -ne [System.Data.ConnectionState]::Open) { Open-Db }
+  if ($script:conn -and $script:conn.State -eq [System.Data.ConnectionState]::Open) {
+    try {
+      $ping = $script:conn.CreateCommand()
+      $ping.CommandText = 'SELECT 1'
+      $ping.CommandTimeout = 5
+      [void]$ping.ExecuteScalar()
+      $ping.Dispose()
+      return
+    }
+    catch { [System.Data.SqlClient.SqlConnection]::ClearAllPools() }
+  }
+  Open-Db
+}
+
+# True when the last error broke the database connection (as opposed to a bad query).
+function Test-DbLost {
+  -not $script:conn -or $script:conn.State -ne [System.Data.ConnectionState]::Open
 }
 
 # Runs SQL with named parameters. Returns rows (list of hashtables), a scalar, or nothing.
@@ -567,8 +594,12 @@ try {
       while ($ex -and $ex -isnot [System.Data.SqlClient.SqlException]) { $ex = $ex.InnerException }
       $msg = if ($ex) { $ex.Message } else { $_.Exception.Message }
       Write-Host "  ! $($ctx.Request.HttpMethod) $path -> $msg" -ForegroundColor Yellow
-      # 547 = constraint violation, 2627/2601 = duplicate key -> client error
-      $code = if ($ex -and $ex.Number -in 547, 2627, 2601) { 400 } else { 500 }
+      # 547 = constraint violation, 2627/2601 = duplicate key -> client error;
+      # connection dropped mid-request -> 503 so the app shows its offline banner
+      $code = if ($ex -and $ex.Number -in 547, 2627, 2601) { 400 }
+              elseif ($parts.Count -ge 1 -and $parts[0] -eq 'api' -and (Test-DbLost)) { 503 }
+              else { 500 }
+      if ($code -eq 503) { $msg = "Database unavailable: $msg" }
       try { Send-Json $ctx $code @{ error = $msg } } catch { }
     }
   }
