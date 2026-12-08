@@ -30,10 +30,17 @@ $SeedPath = Join-Path $Root 'seed.json'
 $Legacy   = Join-Path $Root 'data\db.json'
 $Tracked  = @('status', 'priority', 'assigneeId', 'projectId')   # issue fields that create activity entries
 $MetaKeys = @('workspace', 'teamKey', 'currentUserId')
+$EditableMeta = @('workspace', 'teamKey')                          # what admins can change via PATCH /api/meta
+$SessionDays  = 7
+$MaxFailures  = 5                                                  # wrong passwords before a username is locked...
+$LockMinutes  = 5                                                  # ...for this long
+$PwIterations = 210000                                             # PBKDF2-SHA256 work factor (OWASP 2023+)
+$script:failures = @{}                                             # username -> @{ Count; Until }
 
 # JSON field name -> SQL column, per resource. id / createdAt / updatedAt are common to all.
 $Schema = [ordered]@{
-  members  = @{ Table = 'Members';  Cols = [ordered]@{ name = 'Name'; color = 'Color' } }
+  # Password columns are deliberately not listed, so they can never be read or written through the API.
+  members  = @{ Table = 'Members';  Cols = [ordered]@{ name = 'Name'; color = 'Color'; username = 'Username'; role = 'Role'; active = 'Active' } }
   labels   = @{ Table = 'Labels';   Cols = [ordered]@{ name = 'Name'; color = 'Color' } }
   projects = @{ Table = 'Projects'; Cols = [ordered]@{ name = 'Name'; description = 'Description'; status = 'Status'; leadId = 'LeadId'; targetDate = 'TargetDate'; color = 'Color' } }
   issues   = @{ Table = 'Issues';   Cols = [ordered]@{ number = 'Number'; title = 'Title'; description = 'Description'; status = 'Status'; priority = 'Priority'; assigneeId = 'AssigneeId'; projectId = 'ProjectId'; dueDate = 'DueDate'; creatorId = 'CreatorId' } }
@@ -115,6 +122,32 @@ IF OBJECT_ID(N'dbo.Comments') IS NULL CREATE TABLE dbo.Comments (
   CreatedAt bigint        NOT NULL,
   UpdatedAt bigint        NOT NULL,
   INDEX IX_Comments_Issue (IssueId))
+'@,
+  # --- sign-in (TRK-24): accounts live on Members; passwords are PBKDF2 hashes, never plain text ---
+  @'
+IF COL_LENGTH('dbo.Members', 'Username') IS NULL ALTER TABLE dbo.Members ADD
+  Username           nvarchar(40)   NULL,
+  PasswordHash       varbinary(64)  NULL,
+  PasswordSalt       varbinary(32)  NULL,
+  PasswordIterations int            NULL,
+  Role               nvarchar(20)   NOT NULL CONSTRAINT DF_Members_Role DEFAULT 'member',
+  Active             bit            NOT NULL CONSTRAINT DF_Members_Active DEFAULT 1,
+  MustChangePassword bit            NOT NULL CONSTRAINT DF_Members_MustChange DEFAULT 0
+'@,
+  @'
+IF OBJECT_ID(N'CK_Members_Role') IS NULL ALTER TABLE dbo.Members ADD CONSTRAINT CK_Members_Role CHECK (Role IN ('admin','member'))
+'@,
+  @'
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_Members_Username')
+  CREATE UNIQUE INDEX UX_Members_Username ON dbo.Members (Username) WHERE Username IS NOT NULL
+'@,
+  @'
+IF OBJECT_ID(N'dbo.Sessions') IS NULL CREATE TABLE dbo.Sessions (
+  TokenHash varbinary(32) NOT NULL PRIMARY KEY,   -- SHA-256 of the cookie value; the cookie itself is never stored
+  MemberId  nvarchar(40)  NOT NULL CONSTRAINT FK_Sessions_Member REFERENCES dbo.Members(Id) ON DELETE CASCADE,
+  CreatedAt bigint        NOT NULL,
+  ExpiresAt bigint        NOT NULL,
+  INDEX IX_Sessions_Member (MemberId))
 '@
 )
 
@@ -251,6 +284,12 @@ function ConvertTo-Item([string]$col, $row) {
   $o['createdAt'] = $row['CreatedAt']
   $o['updatedAt'] = $row['UpdatedAt']
   if ($col -eq 'issues') { $o['labelIds'] = @() }
+  if ($col -eq 'members') {
+    # Only whether a password exists is shared, never the password data itself
+    $o['active'] = [bool]$o['active']
+    $o['hasPassword'] = $null -ne $row['PasswordHash']
+    $o['mustChangePassword'] = [bool]$row['MustChangePassword']
+  }
   return $o
 }
 
@@ -336,6 +375,192 @@ function Update-Item([string]$col, [string]$id, $patch, [int64]$now) {
   if ($col -eq 'issues' -and $patch.Contains('labelIds')) { Set-IssueLabels $id $patch['labelIds'] }
 }
 
+# ---------- sign-in & sessions (TRK-24) ----------
+# The leading comma returns the byte[] as one object; without it PowerShell unrolls
+# it into object[], which SQL Server parameters can't store.
+function Get-Sha256([string]$s) { , [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s)) }
+
+function Get-PasswordHash([string]$Password, [byte[]]$Salt, [int]$Iterations) {
+  , [Security.Cryptography.Rfc2898DeriveBytes]::Pbkdf2($Password, $Salt, $Iterations, [Security.Cryptography.HashAlgorithmName]::SHA256, 32)
+}
+
+function Test-PasswordRules([string]$Password) {
+  if ([string]::IsNullOrEmpty($Password) -or $Password.Length -lt 8) { return 'Password must be at least 8 characters.' }
+  if ($Password.Length -gt 200) { return 'Password is too long.' }
+  return $null
+}
+
+function Test-UsernameRules([string]$Username) {
+  if ($Username -notmatch '^[a-z0-9._-]{2,40}$') { return 'Username must be 2-40 characters: lowercase letters, digits, dot, dash or underscore.' }
+  return $null
+}
+
+function Set-MemberPassword([string]$MemberId, [string]$Password, [bool]$MustChange) {
+  $salt = [Security.Cryptography.RandomNumberGenerator]::GetBytes(16)
+  # UpdatedAt is left alone on purpose: a password change shouldn't make an admin's
+  # next edit of this member look like a conflicting edit (TRK-20).
+  Invoke-Sql 'UPDATE dbo.Members SET PasswordHash = @H, PasswordSalt = @S, PasswordIterations = @N, MustChangePassword = @M WHERE Id = @Id' @{
+    H = (Get-PasswordHash $Password $salt $PwIterations); S = $salt; N = $PwIterations; M = [int]$MustChange; Id = $MemberId
+  } -NonQuery
+}
+
+# Public view of the signed-in member (never includes password data).
+function Get-Account([string]$MemberId) {
+  $r = Invoke-Sql 'SELECT Id, Name, Username, Role, Active, MustChangePassword FROM dbo.Members WHERE Id = @Id' @{ Id = $MemberId }
+  if (-not $r.Count) { return $null }
+  $r = $r[0]
+  [ordered]@{ id = $r['Id']; name = $r['Name']; username = $r['Username']; role = $r['Role']; active = [bool]$r['Active']; mustChangePassword = [bool]$r['MustChangePassword'] }
+}
+
+function Test-SetupNeeded { [int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.Members WHERE PasswordHash IS NOT NULL' -Scalar) -eq 0 }
+
+function Get-SessionToken($req) { $c = $req.Cookies['tl_session']; if ($c) { $c.Value } }
+
+# Returns the signed-in account for this request, or $null.
+function Get-SessionUser($req) {
+  $token = Get-SessionToken $req
+  if (-not $token) { return $null }
+  $r = Invoke-Sql 'SELECT s.MemberId FROM dbo.Sessions s JOIN dbo.Members m ON m.Id = s.MemberId WHERE s.TokenHash = @H AND s.ExpiresAt > @Now AND m.Active = 1' @{ H = (Get-Sha256 $token); Now = (Get-Now) }
+  if (-not $r.Count) { return $null }
+  return Get-Account $r[0]['MemberId']
+}
+
+function New-Session($ctx, [string]$MemberId) {
+  $token = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+  $now = Get-Now
+  Invoke-Sql 'DELETE FROM dbo.Sessions WHERE ExpiresAt < @Now' @{ Now = $now } -NonQuery   # tidy up old ones
+  Invoke-Sql 'INSERT INTO dbo.Sessions (TokenHash, MemberId, CreatedAt, ExpiresAt) VALUES (@H, @M, @C, @E)' @{
+    H = (Get-Sha256 $token); M = $MemberId; C = $now; E = $now + $SessionDays * 86400000L
+  } -NonQuery
+  # HttpOnly: page scripts can't read it. SameSite=Strict: other websites can't send it.
+  # Add "; Secure" once Tracklane is served over HTTPS (TRK-25).
+  $ctx.Response.AddHeader('Set-Cookie', "tl_session=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$($SessionDays * 86400)")
+}
+
+function Clear-SessionCookie($ctx) { $ctx.Response.AddHeader('Set-Cookie', 'tl_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0') }
+
+# Wrong-password lockout, kept in memory (resets when the server restarts).
+function Test-Locked([string]$Username) {
+  $f = $script:failures[$Username]
+  return ($f -and $f.Until -and $f.Until -gt [DateTime]::UtcNow)
+}
+function Add-Failure([string]$Username) {
+  $f = $script:failures[$Username] ?? @{ Count = 0; Until = $null }
+  $f.Count++
+  if ($f.Count -ge $MaxFailures) { $f.Until = [DateTime]::UtcNow.AddMinutes($LockMinutes); $f.Count = 0 }
+  $script:failures[$Username] = $f
+}
+
+#   GET  /api/auth/me        who is signed in (+ whether first-time setup is needed)
+#   POST /api/auth/setup     create the first admin (only while no account has a password)
+#   POST /api/auth/login     { username, password }
+#   POST /api/auth/logout
+#   POST /api/auth/password  { currentPassword, newPassword }
+function Invoke-Auth($ctx, [string]$action, $user) {
+  $method = $ctx.Request.HttpMethod
+  if ($action -eq 'me' -and $method -eq 'GET') {
+    if ($user) { return New-Result 200 @{ signedIn = $true; user = $user } }
+    return New-Result 200 @{ signedIn = $false; setupNeeded = (Test-SetupNeeded) }
+  }
+  if ($method -ne 'POST') { return New-Result 405 @{ error = 'Method not allowed' } }
+  $b = Read-Body $ctx.Request
+
+  switch ($action) {
+    'setup' {
+      if (-not (Test-SetupNeeded)) { return New-Result 403 @{ error = 'Setup has already been done. Sign in instead.' } }
+      $name = ([string]$b['name']).Trim(); $username = ([string]$b['username']).Trim().ToLower()
+      if (-not $name) { return New-Result 400 @{ error = 'Name is required.' } }
+      $err = (Test-UsernameRules $username) ?? (Test-PasswordRules ([string]$b['password']))
+      if ($err) { return New-Result 400 @{ error = $err } }
+      $now = Get-Now; $id = New-Id 'm'
+      Use-Tx {
+        Add-Item 'members' @{ id = $id; name = $name; color = '#c96442'; username = $username; role = 'admin'; active = $true; createdAt = $now; updatedAt = $now }
+        Set-MemberPassword $id ([string]$b['password']) $false
+        Set-Meta 'currentUserId' $id
+      } | Out-Null
+      New-Session $ctx $id
+      return New-Result 200 @{ signedIn = $true; user = (Get-Account $id) }
+    }
+    'login' {
+      $username = ([string]$b['username']).Trim().ToLower(); $pw = [string]$b['password']
+      $bad = New-Result 401 @{ error = 'Wrong username or password.' }
+      if (-not $username -or -not $pw) { return $bad }
+      if (Test-Locked $username) { return New-Result 429 @{ error = "Too many wrong passwords. Try again in $LockMinutes minutes." } }
+      $r = Invoke-Sql 'SELECT Id, PasswordHash, PasswordSalt, PasswordIterations, Active FROM dbo.Members WHERE Username = @U' @{ U = $username }
+      $ok = $false
+      if ($r.Count -and $r[0]['PasswordHash']) {
+        $calc = Get-PasswordHash $pw $r[0]['PasswordSalt'] $r[0]['PasswordIterations']
+        $ok = [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($calc, $r[0]['PasswordHash'])
+      }
+      else { [void](Get-PasswordHash $pw ([byte[]]::new(16)) $PwIterations) }   # same delay whether or not the user exists
+      if (-not $ok) { Add-Failure $username; return $bad }
+      if (-not $r[0]['Active']) { return New-Result 403 @{ error = 'This account has been deactivated. Ask an admin.' } }
+      $script:failures.Remove($username)
+      New-Session $ctx $r[0]['Id']
+      return New-Result 200 @{ signedIn = $true; user = (Get-Account $r[0]['Id']) }
+    }
+    'logout' {
+      $token = Get-SessionToken $ctx.Request
+      if ($token) { Invoke-Sql 'DELETE FROM dbo.Sessions WHERE TokenHash = @H' @{ H = (Get-Sha256 $token) } -NonQuery }
+      Clear-SessionCookie $ctx
+      return New-Result 200 @{ signedIn = $false }
+    }
+    'password' {
+      if (-not $user) { return New-Result 401 @{ error = 'Please sign in.' } }
+      $r = Invoke-Sql 'SELECT PasswordHash, PasswordSalt, PasswordIterations FROM dbo.Members WHERE Id = @Id' @{ Id = $user.id }
+      $calc = Get-PasswordHash ([string]$b['currentPassword']) $r[0]['PasswordSalt'] $r[0]['PasswordIterations']
+      if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($calc, $r[0]['PasswordHash'])) {
+        return New-Result 400 @{ error = 'Your current password is not correct.' }
+      }
+      $new = [string]$b['newPassword']
+      $err = Test-PasswordRules $new
+      if ($err) { return New-Result 400 @{ error = $err } }
+      if ($new -eq [string]$b['currentPassword']) { return New-Result 400 @{ error = 'Choose a password different from the current one.' } }
+      Set-MemberPassword $user.id $new $false
+      # Sign out every other browser that was using the old password
+      Invoke-Sql 'DELETE FROM dbo.Sessions WHERE MemberId = @M AND TokenHash <> @H' @{ M = $user.id; H = (Get-Sha256 (Get-SessionToken $ctx.Request)) } -NonQuery
+      return New-Result 200 @{ signedIn = $true; user = (Get-Account $user.id) }
+    }
+  }
+  return New-Result 404 @{ error = 'Not found' }
+}
+
+# ---------- permissions (TRK-24) ----------
+# Admin: everything. Member: issues, projects (no delete), own comments; read-only members/labels/settings.
+# Returns an error message when not allowed, $null when allowed.
+function Test-Permission($user, [string]$Method, [string]$col, $cur) {
+  if ($user.role -eq 'admin' -or $Method -eq 'GET') { return $null }
+  $no = "You don't have permission to do that. Ask an admin."
+  switch ($col) {
+    'issues'   { return $null }
+    'projects' { if ($Method -eq 'DELETE') { return 'Only admins can delete projects.' }; return $null }
+    'comments' {
+      if ($Method -eq 'POST') { return $null }
+      if ($cur -and $cur['authorId'] -eq $user.id -and $cur['kind'] -eq 'comment') { return $null }
+      return 'You can only change your own comments.'
+    }
+    default    { return $no }   # members, labels
+  }
+}
+
+# Checks (and normalises) username / role / active on a member being added or edited.
+function Test-MemberFields($fields, $cur) {
+  if ($fields.Contains('username')) {
+    $u = ([string]$fields['username']).Trim().ToLower()
+    if (-not $u) { $fields['username'] = $null }
+    else {
+      $err = Test-UsernameRules $u
+      if ($err) { return $err }
+      $taken = Invoke-Sql 'SELECT COUNT(*) FROM dbo.Members WHERE Username = @U AND Id <> @Id' @{ U = $u; Id = ($cur ? $cur['id'] : '') } -Scalar
+      if ($taken -gt 0) { return "The username '$u' is already taken." }
+      $fields['username'] = $u
+    }
+  }
+  if ($fields.Contains('role') -and $fields['role'] -notin 'admin', 'member') { return 'Role must be admin or member.' }
+  if ($fields.Contains('active')) { $fields['active'] = [bool]$fields['active'] }
+  return $null
+}
+
 # Loads a whole workspace (seed.json or the old data/db.json) into an empty database.
 function Import-Workspace($data) {
   $now = Get-Now
@@ -411,9 +636,14 @@ function Send-Static($ctx, [string]$path) {
 # Shared by the HTTP API routes. Returns @{ Status; Body }.
 function New-Result([int]$Status, $Body) { [pscustomobject]@{ Status = $Status; Body = $Body } }
 
-function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
+function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $User) {
   if (-not $Schema.Contains($col)) { return New-Result 404 @{ error = "Unknown resource '$col'" } }
   if ($null -eq $Body) { $Body = @{} }
+  if (-not $User) { return New-Result 401 @{ error = 'Please sign in.' } }
+  if ($Method -ne 'GET' -and -not $id) {
+    $deny = Test-Permission $User $Method $col $null
+    if ($deny) { return New-Result 403 @{ error = $deny } }
+  }
 
   if (-not $id) {
     if ($Method -eq 'GET') { return New-Result 200 (Get-Items $col) }
@@ -428,15 +658,16 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
       if ([string]::IsNullOrWhiteSpace([string]$item['title'])) { return New-Result 400 @{ error = 'Title is required' } }
       if (-not $item['status']) { $item['status'] = 'todo' }
       if ($null -eq $item['priority']) { $item['priority'] = 0 }
-      if (-not $item['creatorId']) { $item['creatorId'] = (Get-Meta)['currentUserId'] }
+      $item['creatorId'] = $User.id                       # always the signed-in person
     }
     if ($col -eq 'comments') {
-      if (-not $item['kind']) { $item['kind'] = 'comment' }
-      if (-not $item['authorId']) { $item['authorId'] = (Get-Meta)['currentUserId'] }
+      $item['kind'] = 'comment'                          # activity entries are only written by the server
+      $item['authorId'] = $User.id
     }
     if ($col -in @('members', 'labels', 'projects') -and [string]::IsNullOrWhiteSpace([string]$item['name'])) {
       return New-Result 400 @{ error = 'Name is required' }
     }
+    if ($col -eq 'members') { $err = Test-MemberFields $item $null; if ($err) { return New-Result 400 @{ error = $err } } }
     Use-Tx {
       if ($col -eq 'issues') {
         # Atomically take the next issue number
@@ -451,6 +682,8 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
   if (-not $cur) { return New-Result 404 @{ error = 'Not found' } }
 
   if ($Method -eq 'GET') { return New-Result 200 $cur }
+  $deny = Test-Permission $User $Method $col $cur
+  if ($deny) { return New-Result 403 @{ error = $deny } }
 
   if ($Method -eq 'PATCH') {
     $b = $Body
@@ -467,10 +700,18 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
     if ($col -eq 'issues' -and $b.Contains('title') -and [string]::IsNullOrWhiteSpace([string]$b['title'])) {
       return New-Result 400 @{ error = 'Title is required' }
     }
+    foreach ($k in 'creatorId', 'authorId', 'kind', 'issueId') { $b.Remove($k) }   # who wrote it / where it lives never changes
+    if ($col -eq 'members') {
+      $err = Test-MemberFields $b $cur
+      if (-not $err -and $cur['id'] -eq $User.id -and (($b.Contains('role') -and $b['role'] -ne 'admin') -or ($b.Contains('active') -and -not $b['active']))) {
+        $err = "You can't remove your own admin access or deactivate yourself."
+      }
+      if ($err) { return New-Result 400 @{ error = $err } }
+    }
     $now = Get-Now
     Use-Tx {
       if ($col -eq 'issues') {
-        $me = (Get-Meta)['currentUserId']
+        $me = $User.id
         foreach ($k in $Tracked) {
           if ($b.Contains($k) -and "$($cur[$k])" -ne "$($b[$k])") {
             Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $id; field = $k; from = $cur[$k]; to = $b[$k]; authorId = $me; createdAt = $now; updatedAt = $now }
@@ -478,13 +719,15 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
         }
       }
       Update-Item $col $id $b $now
+      # Deactivated members are signed out everywhere at once
+      if ($col -eq 'members' -and $b.Contains('active') -and -not $b['active']) { Invoke-Sql 'DELETE FROM dbo.Sessions WHERE MemberId = @Id' @{ Id = $id } -NonQuery }
     } | Out-Null
     return New-Result 200 (Get-Item $col $id)
   }
 
   if ($Method -eq 'DELETE') {
-    if ($col -eq 'members' -and $id -eq (Get-Meta)['currentUserId']) {
-      return New-Result 400 @{ error = "You can't remove the current user" }
+    if ($col -eq 'members' -and $id -eq $User.id) {
+      return New-Result 400 @{ error = "You can't remove yourself." }
     }
     Use-Tx {
       if ($col -eq 'projects') { Invoke-Sql 'UPDATE dbo.Issues SET ProjectId = NULL WHERE ProjectId = @Id' @{ Id = $id } -NonQuery }
@@ -507,36 +750,73 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
 }
 
 # ---------- API ----------
-#   GET    /api/health           database connection info
+#   GET    /api/health           database connection info (details only when signed in)
+#   /api/auth/...                sign-in, see Invoke-Auth
 #   GET    /api/state            whole workspace
-#   PATCH  /api/meta             workspace settings
+#   PATCH  /api/meta             workspace settings (admin)
+#   POST   /api/members/{id}/password   set a temporary password (admin)
 #   GET    /api/{collection}
 #   POST   /api/{collection}
 #   GET    /api/{collection}/{id}
 #   PATCH  /api/{collection}/{id}
 #   DELETE /api/{collection}/{id}
+# Everything except health and auth needs a signed-in user.
 function Invoke-Api($ctx, [string[]]$parts) {
   $req = $ctx.Request
   $method = $req.HttpMethod
 
-  if ($parts.Count -eq 2 -and $parts[1] -eq 'health') {
-    return Send-Json $ctx 200 ([ordered]@{
-        ok = $true; engine = 'SQL Server'; version = $script:conn.ServerVersion
-        server = $script:conn.DataSource; database = $script:conn.Database
-      })
+  # Changes must come from Tracklane's own page, not from another website
+  $origin = $req.Headers['Origin']
+  if ($method -ne 'GET' -and $origin -and $origin -ne "$($req.Url.Scheme)://$($req.Headers['Host'])") {
+    return Send-Json $ctx 403 @{ error = 'Request blocked: it did not come from Tracklane.' }
   }
+
+  $user = Get-SessionUser $req
+
+  if ($parts.Count -eq 2 -and $parts[1] -eq 'health') {
+    $h = [ordered]@{ ok = $true }
+    if ($user) { $h.engine = 'SQL Server'; $h.version = $script:conn.ServerVersion; $h.server = $script:conn.DataSource; $h.database = $script:conn.Database }
+    return Send-Json $ctx 200 $h
+  }
+  if ($parts.Count -eq 3 -and $parts[1] -eq 'auth') {
+    $r = Invoke-Auth $ctx $parts[2] $user
+    return Send-Json $ctx $r.Status $r.Body
+  }
+
+  if (-not $user) { return Send-Json $ctx 401 @{ error = 'Please sign in.' } }
+  if ($user.mustChangePassword) { return Send-Json $ctx 403 @{ error = 'Please choose a new password first.' } }
+
   if ($parts.Count -eq 2 -and $parts[1] -eq 'state' -and $method -eq 'GET') {
-    return Send-Json $ctx 200 (Get-State)
+    $s = Get-State
+    $s.meta['currentUserId'] = $user.id   # "me" is whoever is signed in
+    return Send-Json $ctx 200 $s
   }
   if ($parts.Count -eq 2 -and $parts[1] -eq 'meta' -and $method -eq 'PATCH') {
+    if ($user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = 'Only admins can change workspace settings.' } }
     $b = Read-Body $req
-    Use-Tx { foreach ($k in @($b.Keys)) { if ($k -in $MetaKeys) { Set-Meta $k $b[$k] } } } | Out-Null
-    return Send-Json $ctx 200 (Get-Meta)
+    Use-Tx { foreach ($k in @($b.Keys)) { if ($k -in $EditableMeta) { Set-Meta $k $b[$k] } } } | Out-Null
+    $m = Get-Meta; $m['currentUserId'] = $user.id
+    return Send-Json $ctx 200 $m
+  }
+  if ($parts.Count -eq 4 -and $parts[1] -eq 'members' -and $parts[3] -eq 'password' -and $method -eq 'POST') {
+    if ($user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = 'Only admins can set passwords.' } }
+    if ($parts[2] -eq $user.id) { return Send-Json $ctx 400 @{ error = 'Change your own password from "Your account" instead.' } }
+    $target = Get-Item 'members' $parts[2]
+    if (-not $target) { return Send-Json $ctx 404 @{ error = 'Not found' } }
+    if (-not $target['username']) { return Send-Json $ctx 400 @{ error = 'Give this member a username first.' } }
+    $b = Read-Body $req
+    $err = Test-PasswordRules ([string]$b['password'])
+    if ($err) { return Send-Json $ctx 400 @{ error = $err } }
+    Use-Tx {
+      Set-MemberPassword $target['id'] ([string]$b['password']) $true   # they must pick their own at first sign-in
+      Invoke-Sql 'DELETE FROM dbo.Sessions WHERE MemberId = @Id' @{ Id = $target['id'] } -NonQuery
+    } | Out-Null
+    return Send-Json $ctx 200 (Get-Item 'members' $target['id'])
   }
   if ($parts.Count -gt 3) { return Send-Json $ctx 404 @{ error = 'Not found' } }
 
   $body = if ($method -in 'POST', 'PATCH') { Read-Body $req }
-  $r = Invoke-Resource $method $parts[1] $(if ($parts.Count -eq 3) { $parts[2] }) $body
+  $r = Invoke-Resource $method $parts[1] $(if ($parts.Count -eq 3) { $parts[2] }) $body $user
   if ($r.Status -eq 204) { return Send-Bytes $ctx 204 ([byte[]]@()) $null }
   return Send-Json $ctx $r.Status $r.Body
 }

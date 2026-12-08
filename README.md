@@ -47,8 +47,9 @@ On first start the server:
 
 | Table | Holds |
 |---|---|
-| `Meta` | workspace name, issue prefix, current user, next issue number |
-| `Members` | people |
+| `Meta` | workspace name, issue prefix, next issue number |
+| `Members` | people, plus their sign-in: username, role (`admin`/`member`), active flag, PBKDF2 password hash and salt |
+| `Sessions` | signed-in browsers (SHA-256 of the session cookie, never the cookie itself; 7-day expiry) |
 | `Labels` | labels |
 | `Projects` | projects (`LeadId` → `Members`) |
 | `Issues` | issues (`AssigneeId`/`CreatorId` → `Members`, `ProjectId` → `Projects`) |
@@ -97,6 +98,34 @@ $env:TRACKLANE_CONNECTION_STRING = "Server=localhost;Database=Tracklane;User Id=
 
 To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane"` and restart the server.
 
+## Sign-in and permissions
+
+- **First start:** the app shows a one-time **Set up Tracklane** screen. The account created there is the first **Admin**.
+- **Adding people (Admin):** Settings → Members → add the person with a username, then **Set password** to
+  give them a temporary password. They must choose their own password the first time they sign in.
+  Members without a username can still be assigned issues; they just can't sign in.
+- **Roles:**
+
+  | | Admin | Member |
+  |---|---|---|
+  | Issues: create, edit, delete | ✔ | ✔ |
+  | Projects: create, edit | ✔ | ✔ |
+  | Projects: delete | ✔ | |
+  | Comments | any | own only |
+  | Members, roles, passwords, labels, workspace settings | ✔ | |
+
+  Rules are enforced by the server on every request; hidden buttons are only a convenience.
+- **Security:** passwords are stored as PBKDF2-SHA256 hashes (210 000 iterations, per-user salt).
+  The session cookie is `HttpOnly` and `SameSite=Strict`, and changes from other websites are refused.
+  5 wrong passwords lock that username for 5 minutes. Changing your password or being deactivated
+  signs out your other sessions.
+- **Locked out?** Anyone who can change the database on this PC can set a temporary password:
+
+  ```powershell
+  pwsh -File scripts\reset-password.ps1 -List              # see accounts
+  pwsh -File scripts\reset-password.ps1 -Username alex     # asks for the temporary password
+  ```
+
 ## Features
 
 - **Overview**: stat tiles, your assigned issues, project progress, a status/priority breakdown and recent activity
@@ -104,7 +133,7 @@ To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane
 - **Filters**: search plus status, priority, assignee, label and project
 - **Issue page**: title and description that save as you type, a properties panel that stays in view, comments and change history
 - **Projects**: status, lead, target date, color, progress bar
-- **Settings**: workspace name, issue ID prefix, members, labels, theme, backup download
+- **Settings**: your account and password, workspace name, issue ID prefix, members and their sign-in, labels, theme, backup download
 - **Collapsible sidebar** (icon-only mode) with a database connection badge
 - **Light, dark or system theme**, and a responsive layout for phones
 
@@ -125,9 +154,8 @@ To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane
 | **SQL Server must be running** | If the service is stopped the app shows "Database offline" and can't save. | Set the SQL Server service to start automatically. The server reconnects on the next request once it's back. |
 | **One request at a time** | The PowerShell server handles requests one after another. That's fine for one person, but slow for a team. | Move the API to Node.js (Express or Fastify) or ASP.NET Core with a connection pool. The frontend doesn't need to change. |
 | **Whole workspace loaded at once** | `/api/state` sends every issue. That's fast for a few thousand issues, then gets slow. | Add paginated endpoints (`/api/issues?status=todo&page=2`) and load issue details on demand. |
-| **No login or permissions** | Anyone on this PC who opens the page can change anything. | Add sign-in (for example Windows auth or OAuth) and a per-user `currentUserId`, then role checks in the API. |
-| **Localhost only** | Other devices can't open it. | Run behind IIS or a reverse proxy with HTTPS, and add login first. |
-| **Last write wins** | If two tabs edit the same issue, the later save replaces the earlier one. | Compare `updatedAt` on save (optimistic concurrency) and warn on conflict. |
+| **Localhost only, plain HTTP** | Other devices can't open it, and the session cookie isn't marked `Secure`. | Run behind IIS or a reverse proxy with HTTPS, then add `Secure` to the session cookie. |
+| **Lockout counter is in memory** | Restarting the server resets the wrong-password counter. | Store failed attempts in the database if that matters. |
 | **Schema changes are manual** | Tables are only created, never altered. | Add versioned migration scripts (a `SchemaVersion` table, or a tool like DbUp or Flyway). |
 | **Backups need scheduling** | Without the scheduled task, a disk failure loses data. | Run `scripts\register-backup-task.ps1`, and use `-CopyTo` to keep copies off this PC. |
 
@@ -139,6 +167,7 @@ start.cmd         double-click launcher
 scripts/
   backup.ps1                 verified .bak backup with rotation
   register-backup-task.ps1   nightly backup as a Windows scheduled task
+  reset-password.ps1         set a temporary password when someone is locked out
 seed.json         sample data loaded into an empty database
 public/
   index.html      app shell
