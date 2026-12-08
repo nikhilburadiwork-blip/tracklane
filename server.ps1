@@ -454,6 +454,16 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body) {
 
   if ($Method -eq 'PATCH') {
     $b = $Body
+    # Conflict check (TRK-20): the client sends the updatedAt it last saw. If the
+    # item has been saved since, refuse with 409 and return the current version so
+    # the client can ask the user. Clients that don't send it keep last-write-wins.
+    # (The listener handles one request at a time, so check-then-update can't race.)
+    if ($b.Contains('baseUpdatedAt')) {
+      $base = $b['baseUpdatedAt']; $b.Remove('baseUpdatedAt')
+      if ($null -ne $base -and [int64]$base -ne [int64]$cur['updatedAt']) {
+        return New-Result 409 @{ error = 'This was changed by someone else since you opened it.'; current = $cur }
+      }
+    }
     if ($col -eq 'issues' -and $b.Contains('title') -and [string]::IsNullOrWhiteSpace([string]$b['title'])) {
       return New-Result 400 @{ error = 'Title is required' }
     }

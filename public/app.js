@@ -131,15 +131,84 @@ const themeIcon = () => ({ light: I.sun, dark: I.moon, system: I.monitor }[S.the
 const api = {
   async call(method, url, body) {
     const res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
-    if (!res.ok) { let msg = res.statusText; try { msg = (await res.json()).error || msg; } catch (e) {} throw new Error(msg); }
+    if (!res.ok) {
+      let msg = res.statusText, data = null;
+      try { data = await res.json(); msg = data.error || msg; } catch (e) {}
+      throw Object.assign(new Error(msg), { status: res.status, data });
+    }
     return res.status === 204 ? null : res.json();
   },
   state: () => api.call('GET', '/api/state'),
   create: (col, data) => api.call('POST', `/api/${col}`, data),
-  update: (col, id, data) => api.call('PATCH', `/api/${col}/${id}`, data),
+  update: (col, id, data) => saveWithConflictCheck(col, id, data),
   remove: (col, id) => api.call('DELETE', `/api/${col}/${id}`),
   meta: (data) => api.call('PATCH', '/api/meta', data),
 };
+// ---------- conflicting edits (TRK-20) ----------
+// Every save says which version of the item it was based on (updatedAt). If someone
+// else saved in between, the server answers 409 and we ask the user what to do.
+// Saves to the same item run one after another, so a quick second save from this tab
+// is based on the first one's result instead of looking like a conflict.
+const saveQueues = {};
+function saveWithConflictCheck(col, id, data) {
+  const key = col + '/' + id;
+  const run = async () => {
+    const send = (base) => api.call('PATCH', `/api/${col}/${id}`, { ...data, baseUpdatedAt: base ?? null });
+    let r;
+    try { r = await send(byId(col, id)?.updatedAt); }
+    catch (e) {
+      if (e.status !== 409 || !e.data?.current) throw e;
+      const choice = await askConflict(col, e.data.current, data);
+      if (choice !== 'mine') {
+        replaceLocal(col, e.data.current);
+        render();
+        throw Object.assign(new Error('Kept the other version'), { quiet: true });
+      }
+      r = await send(e.data.current.updatedAt);
+    }
+    replaceLocal(col, r);
+    return r;
+  };
+  const p = (saveQueues[key] || Promise.resolve()).catch(() => {}).then(run);
+  saveQueues[key] = p;
+  return p;
+}
+function replaceLocal(col, item) { const cur = byId(col, item.id); if (cur) Object.assign(cur, item); }
+
+const FIELD_NAMES = { title: 'Title', description: 'Description', status: 'Status', priority: 'Priority', assigneeId: 'Assignee', projectId: 'Project', dueDate: 'Due date', labelIds: 'Labels', name: 'Name', body: 'Text', color: 'Colour' };
+function showValue(k, v) {
+  if (v == null || v === '' || (Array.isArray(v) && !v.length)) return '<span class="muted">(empty)</span>';
+  if (k === 'status') return esc(STATUS_MAP[v]?.name || v);
+  if (k === 'assigneeId') return esc(member(v)?.name || v);
+  if (k === 'projectId') return esc(byId('projects', v)?.name || v);
+  if (k === 'labelIds') return esc(v.map((x) => byId('labels', x)?.name || x).join(', '));
+  const s = String(v);
+  return esc(s.length > 160 ? s.slice(0, 160) + '…' : s);
+}
+/** Show "theirs vs yours" for the fields this save touches; resolves 'mine' or 'theirs'. */
+function askConflict(col, current, mine) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; closeModal(); resolve(v); };
+    const what = col === 'issues' ? issueKey(current) : (current.name || 'This item');
+    const rows = Object.keys(mine).map((k) => `<tr><th>${esc(FIELD_NAMES[k] || k)}</th><td>${showValue(k, current[k])}</td><td>${showValue(k, mine[k])}</td></tr>`).join('');
+    openModal(`
+      <div class="modal-head">${I.alert}<b>${esc(what)} was changed by someone else</b><span class="spacer"></span></div>
+      <div class="modal-body">
+        <p class="muted">It was saved somewhere else after you opened it. Saving yours now would overwrite that change.</p>
+        <table class="conflict"><thead><tr><th></th><th>Saved now</th><th>Your change</th></tr></thead><tbody>${rows}</tbody></table>
+      </div>
+      <div class="modal-foot"><span class="spacer"></span>
+        <button class="btn ghost" id="cf-theirs">Keep theirs</button>
+        <button class="btn primary" id="cf-mine">Overwrite with mine</button></div>`, 'modal-conflict');
+    $('#cf-theirs').onclick = () => finish('theirs');
+    $('#cf-mine').onclick = () => finish('mine');
+    // Closing the dialog any other way (Esc, clicking outside) = keep theirs: nothing gets overwritten.
+    const ov = S.overlay;
+    new MutationObserver((_, obs) => { if (!ov.isConnected) { obs.disconnect(); finish('theirs'); } }).observe(document.body, { childList: true });
+  });
+}
+
 /** Run a write, reload state, re-render. */
 async function mutate(fn, okMsg) {
   try {
@@ -149,7 +218,7 @@ async function mutate(fn, okMsg) {
     if (okMsg) toast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
     return r ?? true;
   } catch (e) {
-    toast('Error: ' + e.message, true);
+    if (!e.quiet) toast('Error: ' + e.message, true);
     refreshHealth();
     return null;
   }
@@ -190,7 +259,7 @@ async function saveQuiet(id, patch) {
   try {
     const r = await api.update('issues', id, patch);
     const i = byId('issues', id); if (i) Object.assign(i, r);
-  } catch (e) { toast('Error: ' + e.message, true); refreshHealth(); }
+  } catch (e) { if (!e.quiet) toast('Error: ' + e.message, true); refreshHealth(); }
 }
 const timers = {};
 const debounce = (key, ms, fn) => { clearTimeout(timers[key]); timers[key] = setTimeout(fn, ms); };
