@@ -46,7 +46,8 @@ const PSTATUS_MAP = Object.fromEntries(PSTATUS.map((p) => [p.id, p]));
 const MEMBER_COLORS = ['#c96442', '#5b8def', '#3f9f6e', '#a970d6', '#d4932f', '#e5484d', '#3fb5b5', '#8a8780'];
 const isOpen = (i) => i.status !== 'done' && i.status !== 'canceled';
 
-const me = () => S.db.meta.currentUserId;
+const me = () => S.user?.id ?? S.db.meta.currentUserId;   // the signed-in person (TRK-24)
+const isAdmin = () => S.user?.role === 'admin';
 const byId = (col, id) => (id ? S.db[col].find((x) => x.id === id) : undefined);
 const member = (id) => byId('members', id);
 const issueKey = (i) => `${S.db.meta.teamKey}-${i.number}`;
@@ -94,6 +95,7 @@ const I = {
   db: svg('<ellipse cx="8" cy="3.8" rx="5" ry="1.8"/><path d="M3 3.8v8.4c0 1 2.2 1.8 5 1.8s5-.8 5-1.8V3.8"/><path d="M3 8c0 1 2.2 1.8 5 1.8s5-.8 5-1.8"/>', 14),
   rail: svg('<rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/>'),
   group: svg('<path d="M2.5 4h11M4.5 8h9M6.5 12h7"/>', 14),
+  logout: svg('<path d="M6.5 2.5h-3v11h3M10 5l3 3-3 3M13 8H6"/>'),
   alert: svg('<circle cx="8" cy="8" r="6"/><path d="M8 4.8v3.6"/><circle cx="8" cy="11" r=".4" fill="currentColor"/>'),
 };
 const LOGO = `<svg viewBox="0 0 20 20" width="22" height="22"><rect width="20" height="20" rx="5" fill="var(--accent)"/><path d="M5 13.5l4-7M9 13.5l4-7M13 13.5l2-3.5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>`;
@@ -134,6 +136,8 @@ const api = {
     if (!res.ok) {
       let msg = res.statusText, data = null;
       try { data = await res.json(); msg = data.error || msg; } catch (e) {}
+      // Session ended (expired, signed out elsewhere, deactivated): back to the sign-in screen
+      if (res.status === 401 && !url.startsWith('/api/auth/') && S.db) authScreen('login', 'Your session has ended. Please sign in again.');
       throw Object.assign(new Error(msg), { status: res.status, data });
     }
     return res.status === 204 ? null : res.json();
@@ -231,7 +235,7 @@ async function refreshHealth() {
   try { S.health = await api.call('GET', '/api/health'); }
   catch (e) { S.health = { ok: false, serverDown: e instanceof TypeError }; } // TypeError = no response at all
   showOffline(S.health);
-  if (S.health.ok && wasDown) {
+  if (S.health.ok && wasDown && S.db) {
     // Back online: reload so the screen matches what is really saved.
     try { S.db = await api.state(); toast('Reconnected to the database'); } catch (e) {}
   }
@@ -354,7 +358,8 @@ function sidebar(r) {
       ${nav('#/settings', I.settings, 'Settings', r.name === 'settings')}
       ${dbBadge}
       <div class="me-row">${avatar(me(), 'sm')}<span class="me-name">${esc(member(me())?.name || '')}</span>
-        <button class="ib" data-act="cycle-theme" title="Theme: ${S.theme}">${themeIcon()}</button></div>
+        <button class="ib" data-act="cycle-theme" title="Theme: ${S.theme}">${themeIcon()}</button>
+        <button class="ib" data-act="sign-out" title="Sign out">${I.logout}</button></div>
     </div>`;
 }
 
@@ -552,7 +557,7 @@ function feedItem(c) {
   const who = esc(member(c.authorId)?.name || 'Someone');
   if (c.kind === 'activity') return `<div class="feed-item">${avatar(c.authorId, 'xs')}<span><b>${who}</b> ${activityText(c)}</span><span class="when">${relTime(c.createdAt)}</span></div>`;
   return `<div class="comment"><div class="comment-head">${avatar(c.authorId, 'xs')}<b>${who}</b><span class="when">${relTime(c.createdAt)}</span>
-    <button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button></div>
+    ${c.authorId === me() || isAdmin() ? `<button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button>` : ''}</div>
     <div class="comment-body">${esc(c.body).replace(/\n/g, '<br>')}</div></div>`;
 }
 function propsPanel(i) {
@@ -689,7 +694,7 @@ function openProjectModal(p = null) {
       </div>
       <label>Color<div class="swatches">${colors.map((c) => `<label class="sw"><input type="radio" name="p-color" value="${esc(c)}" ${c === v.color ? 'checked' : ''}><span style="background:${esc(c)}"></span></label>`).join('')}</div></label>
     </div>
-    <div class="modal-foot">${p ? `<button class="btn ghost danger" data-act="delete-project" data-id="${p.id}">${I.trash} Delete</button>` : ''}<span class="spacer"></span>
+    <div class="modal-foot">${p && isAdmin() ? `<button class="btn ghost danger" data-act="delete-project" data-id="${p.id}">${I.trash} Delete</button>` : ''}<span class="spacer"></span>
       <button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn primary" data-act="save-project" data-id="${p?.id || ''}">${p ? 'Save changes' : 'Create project'}</button></div>`, 'modal-form');
   $('#p-name').focus();
 }
@@ -851,24 +856,50 @@ function settingsPage() {
   const m = S.db.meta;
   const openCount = (id) => S.db.issues.filter((i) => i.assigneeId === id && isOpen(i)).length;
   const useCount = (id) => S.db.issues.filter((i) => (i.labelIds || []).includes(id)).length;
+  const admin = isAdmin();
+  const roleName = (r) => (r === 'admin' ? 'Admin' : 'Member');
+  const signInState = (x) => (!x.active ? '<span class="tag bad">Deactivated</span>'
+    : !x.username ? '<span class="tag">No sign-in</span>'
+    : !x.hasPassword ? '<span class="tag warn">No password yet</span>'
+    : x.mustChangePassword ? '<span class="tag warn">Temporary password</span>'
+    : '<span class="tag ok">Can sign in</span>');
+  const memberRow = (x) => admin
+    ? `<div class="member-row ${x.active ? '' : 'inactive'}">
+        <div class="mr-main">${avatar(x.id, 'sm')}
+          <input class="inline" data-member="${x.id}" value="${esc(x.name)}" title="Name">
+          <input class="inline mono" data-member-username="${x.id}" value="${esc(x.username || '')}" placeholder="add username" title="Username used to sign in" autocomplete="off">
+          <select data-member-role="${x.id}" ${x.id === me() ? 'disabled title="You can\'t change your own role"' : ''}><option value="member" ${x.role !== 'admin' ? 'selected' : ''}>Member</option><option value="admin" ${x.role === 'admin' ? 'selected' : ''}>Admin</option></select></div>
+        <div class="mr-sub">${signInState(x)}<span class="muted">${openCount(x.id)} open</span><span class="spacer"></span>
+          ${x.id === me() ? '<span class="muted">This is you</span>' : `
+            <button class="btn ghost sm" data-act="set-password" data-id="${x.id}" title="Set a temporary password">Set password</button>
+            <button class="btn ghost sm" data-act="toggle-active" data-id="${x.id}">${x.active ? 'Deactivate' : 'Reactivate'}</button>
+            <button class="ib sm" data-act="delete-member" data-id="${x.id}" title="Remove member">${I.trash}</button>`}</div></div>`
+    : `<div class="list-row">${avatar(x.id, 'sm')}<span style="flex:1">${esc(x.name)}${x.id === me() ? ' <span class="muted">(you)</span>' : ''}</span><span class="muted">${roleName(x.role)} · ${openCount(x.id)} open</span></div>`;
   return `
   <header class="page-head"><div class="page-head-row">${navToggle()}
     <div><h1 class="page-title">Settings</h1><p class="page-sub">Manage your workspace, people and labels.</p></div></div>
     <div class="filters" style="padding:8px 0 0;border:0"></div></header>
   <div class="settings">
-    <section class="card"><h2>Workspace</h2><p>Changes save automatically.</p>
+    <section class="card"><h2>Your account</h2>
+      <p>Signed in as <b>${esc(S.user?.name || '')}</b> (<code>${esc(S.user?.username || '')}</code>) · ${roleName(S.user?.role)}</p>
+      <form class="form-row" id="pw-form" autocomplete="off">
+        <label>Current password<input type="password" name="currentPassword" autocomplete="current-password" required></label>
+        <label>New password<input type="password" name="newPassword" autocomplete="new-password" minlength="8" required></label>
+        <label>Repeat new password<input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
+        <button class="btn" type="submit">Change password</button>
+      </form></section>
+    <section class="card"><h2>Workspace</h2><p>${admin ? 'Changes save automatically.' : 'Only admins can change these.'}</p>
       <div class="form-row">
-        <label>Workspace name<input data-meta="workspace" value="${esc(m.workspace)}"></label>
-        <label>Issue ID prefix<input data-meta="teamKey" value="${esc(m.teamKey)}" maxlength="5"></label>
-        <label>You are<select data-meta="currentUserId">${S.db.members.map((x) => `<option value="${x.id}" ${x.id === m.currentUserId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
+        <label>Workspace name<input data-meta="workspace" value="${esc(m.workspace)}" ${admin ? '' : 'disabled'}></label>
+        <label>Issue ID prefix<input data-meta="teamKey" value="${esc(m.teamKey)}" maxlength="5" ${admin ? '' : 'disabled'}></label>
       </div></section>
-    <section class="card"><h2>Members</h2><p>People who can be assigned issues. Click a name to rename.</p>
-      <div>${S.db.members.map((x) => `<div class="list-row">${avatar(x.id, 'sm')}<input class="inline" data-member="${x.id}" value="${esc(x.name)}"><span class="muted">${openCount(x.id)} open</span>
-        ${x.id !== m.currentUserId ? `<button class="ib sm" data-act="delete-member" data-id="${x.id}" title="Remove member">${I.trash}</button>` : '<span style="width:22px"></span>'}</div>`).join('')}</div>
-      <div class="add-row"><input type="text" id="new-member" placeholder="Full name"><button class="btn" data-act="add-member">${I.plus} Add member</button></div></section>
-    <section class="card"><h2>Labels</h2><p>Use labels to categorise issues.</p>
-      <div>${S.db.labels.map((l) => `<div class="list-row">${dot(l.color)}<span style="flex:1">${esc(l.name)}</span><span class="muted">${useCount(l.id)} issues</span><button class="ib sm" data-act="delete-label" data-id="${l.id}" title="Delete label">${I.trash}</button></div>`).join('')}</div>
-      <div class="add-row"><input type="color" id="new-label-color" value="#8e6fd8" title="Label color"><input type="text" id="new-label" placeholder="Label name"><button class="btn" data-act="add-label">${I.plus} Add label</button></div></section>
+    <section class="card"><h2>Members</h2>
+      <p>${admin ? 'Give someone a username and use <b>Set password</b> to create a temporary password. They choose their own the first time they sign in. Members without a username can still be assigned issues.' : 'People in this workspace. Only admins can add or change members.'}</p>
+      <div>${S.db.members.map(memberRow).join('')}</div>
+      ${admin ? `<div class="add-row"><input type="text" id="new-member" placeholder="Full name"><input type="text" id="new-member-username" placeholder="username (optional)" autocomplete="off"><button class="btn" data-act="add-member">${I.plus} Add member</button></div>` : ''}</section>
+    <section class="card"><h2>Labels</h2><p>Use labels to categorise issues.${admin ? '' : ' Only admins can add or delete labels.'}</p>
+      <div>${S.db.labels.map((l) => `<div class="list-row">${dot(l.color)}<span style="flex:1">${esc(l.name)}</span><span class="muted">${useCount(l.id)} issues</span>${admin ? `<button class="ib sm" data-act="delete-label" data-id="${l.id}" title="Delete label">${I.trash}</button>` : ''}</div>`).join('')}</div>
+      ${admin ? `<div class="add-row"><input type="color" id="new-label-color" value="#8e6fd8" title="Label color"><input type="text" id="new-label" placeholder="Label name"><button class="btn" data-act="add-label">${I.plus} Add label</button></div>` : ''}</section>
     <section class="card"><h2>Appearance</h2><p>Choose how Tracklane looks on this device.</p>
       <div class="seg">${[['system', I.monitor, 'System'], ['light', I.sun, 'Light'], ['dark', I.moon, 'Dark']].map(([k, ic, n]) => `<button class="${S.theme === k ? 'on' : ''}" data-act="theme" data-theme="${k}">${ic}${n}</button>`).join('')}</div></section>
     <section class="card"><h2>Data</h2>
@@ -933,7 +964,26 @@ const actions = {
   'add-member': () => {
     const el = $('#new-member'); const name = el.value.trim();
     if (!name) { el.focus(); return; }
-    mutate(() => api.create('members', { name, color: MEMBER_COLORS[S.db.members.length % MEMBER_COLORS.length] }), `Added ${name}`);
+    const username = $('#new-member-username')?.value.trim().toLowerCase() || null;
+    mutate(() => api.create('members', { name, username, color: MEMBER_COLORS[S.db.members.length % MEMBER_COLORS.length] }), `Added ${name}`);
+  },
+  'set-password': (t) => openSetPassword(member(t.dataset.id)),
+  'save-temp-password': async (t) => {
+    const pw = $('#tp-input').value;
+    if (pw.length < 8) { toast('Password must be at least 8 characters.', true); return; }
+    const m = member(t.dataset.id);
+    const ok = await mutate(() => api.call('POST', `/api/members/${t.dataset.id}/password`, { password: pw }), `Temporary password set for ${m?.name}`);
+    if (ok) closeModal();
+  },
+  'gen-password': () => { const el = $('#tp-input'); el.value = randomPassword(); el.select(); },
+  'toggle-active': (t) => {
+    const m = member(t.dataset.id); if (!m) return;
+    if (m.active && !confirm(`Deactivate ${m.name}? They are signed out at once and can't sign in until reactivated. Their issues stay as they are.`)) return;
+    mutate(() => api.update('members', m.id, { active: !m.active }), m.active ? `${m.name} deactivated` : `${m.name} reactivated`);
+  },
+  'sign-out': async () => {
+    try { await api.call('POST', '/api/auth/logout'); } catch (e) {}
+    location.hash = ''; location.reload();
   },
   'delete-member': (t) => { const m = member(t.dataset.id); if (m && confirm(`Remove ${m.name}? Their issues become unassigned.`)) mutate(() => api.remove('members', m.id), 'Member removed'); },
   'add-label': () => {
@@ -958,6 +1008,7 @@ document.addEventListener('keydown', (e) => {
   const tg = e.target;
   const typing = tg.closest?.('input,textarea,select,[contenteditable]');
   const mod = e.ctrlKey || e.metaKey;
+  if (!S.db) return;   // signed out: no shortcuts on the sign-in screen
 
   if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); S.modal?.classList.contains('modal-pal') ? closeModal() : openPalette(); return; }
 
@@ -1013,6 +1064,8 @@ document.addEventListener('change', (e) => {
   if (t.classList.contains('prop-date')) mutate(() => api.update('issues', t.dataset.id, { dueDate: t.value || null }));
   else if (t.id === 'd-due') S.draft.dueDate = t.value || null;
   else if (t.dataset.member) { const v = t.value.trim(); if (v) mutate(() => api.update('members', t.dataset.member, { name: v }), 'Saved'); }
+  else if (t.dataset.memberUsername) { mutate(() => api.update('members', t.dataset.memberUsername, { username: t.value.trim().toLowerCase() || null }), 'Username saved').then((ok) => { if (!ok) render(); }); }
+  else if (t.dataset.memberRole) { mutate(() => api.update('members', t.dataset.memberRole, { role: t.value }), 'Role saved').then((ok) => { if (!ok) render(); }); }
   else if (t.dataset.meta) {
     let v = t.value.trim();
     if (t.dataset.meta === 'teamKey') v = v.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -1041,20 +1094,112 @@ document.addEventListener('drop', (e) => {
   if (i && i.status !== col.dataset.status) mutate(() => api.update('issues', i.id, { status: col.dataset.status }), `${issueKey(i)} → ${STATUS_MAP[col.dataset.status].name}`);
 });
 
+// ---------- sign-in (TRK-24) ----------
+const AUTH_COPY = {
+  login:  { title: 'Sign in to Tracklane', button: 'Sign in' },
+  setup:  { title: 'Set up Tracklane', button: 'Create admin account',
+            intro: 'Create the first account. It becomes the Admin, who can add everyone else.' },
+  change: { title: 'Choose a new password', button: 'Save new password',
+            intro: 'You signed in with a temporary password. Choose your own to continue.' },
+};
+function authScreen(mode, notice = '') {
+  S.db = null; closeModal(); closeMenu();
+  const c = AUTH_COPY[mode];
+  const field = (name, label, type = 'text', extra = '') => `<label>${label}<input name="${name}" type="${type}" ${extra} required></label>`;
+  const fields = {
+    login: field('username', 'Username', 'text', 'autocomplete="username" autocapitalize="off" spellcheck="false" autofocus') +
+           field('password', 'Password', 'password', 'autocomplete="current-password"'),
+    setup: field('name', 'Your name', 'text', 'autocomplete="name" autofocus') +
+           field('username', 'Username', 'text', 'autocomplete="username" autocapitalize="off" spellcheck="false" pattern="[a-zA-Z0-9._\\-]{2,40}" title="2-40 letters, digits, dot, dash or underscore"') +
+           field('password', 'Password (at least 8 characters)', 'password', 'autocomplete="new-password" minlength="8"') +
+           field('confirm', 'Repeat password', 'password', 'autocomplete="new-password" minlength="8"'),
+    change: field('currentPassword', 'Temporary password', 'password', 'autocomplete="current-password" autofocus') +
+            field('newPassword', 'New password (at least 8 characters)', 'password', 'autocomplete="new-password" minlength="8"') +
+            field('confirm', 'Repeat new password', 'password', 'autocomplete="new-password" minlength="8"'),
+  }[mode];
+  $('#app').className = '';
+  $('#app').innerHTML = `<div class="auth"><form class="auth-card" id="auth-form" data-mode="${mode}">
+      <div class="auth-logo">${LOGO}<span>Tracklane</span></div>
+      <h1>${c.title}</h1>
+      ${c.intro ? `<p class="muted">${c.intro}</p>` : ''}
+      ${notice ? `<p class="auth-notice">${esc(notice)}</p>` : ''}
+      ${fields}
+      <p class="auth-error" id="auth-error" role="alert" hidden></p>
+      <button class="btn primary" type="submit">${c.button}</button>
+      ${mode === 'change' ? '<button class="btn ghost" type="button" data-act="sign-out">Sign out</button>' : ''}
+    </form></div>`;
+  document.title = c.title + ' · Tracklane';
+  ($('#auth-form [autofocus]') || $('#auth-form input'))?.focus();
+}
+async function submitAuth(form) {
+  const mode = form.dataset.mode, d = Object.fromEntries(new FormData(form));
+  const err = $('#auth-error'), btn = form.querySelector('button[type=submit]');
+  const fail = (m) => { err.textContent = m; err.hidden = false; btn.disabled = false; };
+  if ('confirm' in d && d.confirm !== (d.password ?? d.newPassword)) return fail("The two passwords don't match.");
+  btn.disabled = true; err.hidden = true;
+  try {
+    const path = { login: 'login', setup: 'setup', change: 'password' }[mode];
+    const r = await api.call('POST', '/api/auth/' + path, d);
+    S.user = r.user;
+    await start();
+  } catch (e) { fail(e.message); }
+}
+async function submitPasswordChange(form) {
+  const d = Object.fromEntries(new FormData(form));
+  if (d.newPassword !== d.confirm) { toast("The two new passwords don't match.", true); return; }
+  try {
+    const r = await api.call('POST', '/api/auth/password', d);
+    S.user = r.user; form.reset();
+    toast('Password changed. Other devices have been signed out.');
+  } catch (e) { toast('Error: ' + e.message, true); }
+}
+document.addEventListener('submit', (e) => {
+  if (e.target.id === 'auth-form') { e.preventDefault(); submitAuth(e.target); }
+  else if (e.target.id === 'pw-form') { e.preventDefault(); submitPasswordChange(e.target); }
+});
+
+function randomPassword() {
+  const abc = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const b = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(b, (x) => abc[x % abc.length]).join('');
+}
+function openSetPassword(m) {
+  if (!m) return;
+  if (!m.username) { toast(`Give ${m.name} a username first.`, true); return; }
+  openModal(`
+    <div class="modal-head"><b>Set a temporary password for ${esc(m.name)}</b><span class="spacer"></span><button class="ib" data-act="close-modal">${I.x}</button></div>
+    <div class="modal-body">
+      <p class="muted">Tell ${esc(m.name)} this password privately. They sign in as <code>${esc(m.username)}</code> and must choose their own password straight away. Any devices they're signed in on are signed out.</p>
+      <div class="add-row"><input type="text" id="tp-input" class="mono" minlength="8" autocomplete="off" spellcheck="false" placeholder="At least 8 characters">
+        <button class="btn" data-act="gen-password">Generate</button></div>
+    </div>
+    <div class="modal-foot"><span class="spacer"></span><button class="btn ghost" data-act="close-modal">Cancel</button>
+      <button class="btn primary" data-act="save-temp-password" data-id="${m.id}">Set password</button></div>`, 'modal-small');
+  $('#tp-input').focus();
+}
+
 // ---------- boot ----------
-(async function init() {
+let watching = false;
+async function start() {
   applyTheme();
-  try { S.db = await api.state(); }
+  let who;
+  try { who = await api.call('GET', '/api/auth/me'); }
   catch (e) {
     $('#app').innerHTML = `<div class="boot"><div><h2 style="font-family:var(--serif);font-weight:500">Can't load Tracklane</h2>
       <p class="muted">${esc(e.message)}</p>
       <p class="muted">Make sure <code>start.cmd</code> is running and the SQL Server service is started.</p>
       <p class="muted">Retrying automatically every 5 seconds…</p></div></div>`;
-    setTimeout(init, 5000);
+    setTimeout(start, 5000);
     return;
   }
-  if (!location.hash) history.replaceState(null, '', '#/overview');
+  if (!who.signedIn) return authScreen(who.setupNeeded ? 'setup' : 'login');
+  S.user = who.user;
+  if (S.user.mustChangePassword) return authScreen('change');
+  try { S.db = await api.state(); }
+  catch (e) { if (e.status !== 401) { toast('Error: ' + e.message, true); setTimeout(start, 5000); } return; }
+  if (!location.hash || location.hash === '#') history.replaceState(null, '', '#/overview');
   render();
   await refreshHealth();
-  watchHealth();
-})();
+  if (!watching) { watching = true; watchHealth(); }
+}
+start();
