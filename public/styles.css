@@ -345,6 +345,13 @@ input[type=color] { width: 34px; height: 34px; padding: 2px; border: 1px solid v
 .auth-card input { height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 14px; outline: 0; }
 .auth-card input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .auth-card .btn { justify-content: center; height: 36px; }
+.pw-wrap { position: relative; display: block; }
+.pw-wrap input { width: 100%; padding-right: 38px; }
+.pw-eye { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); display: grid; place-items: center; width: 30px; height: 28px; border-radius: 6px; color: var(--muted); background: none; border: 0; cursor: pointer; }
+.pw-eye:hover { color: var(--text); background: var(--hover, rgba(127,127,127,.12)); }
+.pw-eye:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pw-eye[aria-pressed="true"] { color: var(--accent); }
+.pw-wrap input::-ms-reveal, .pw-wrap input::-ms-clear { display: none; }
 .auth-error { color: var(--danger); font-size: 13px; }
 .auth-notice { background: var(--accent-soft); border-radius: 8px; padding: 8px 10px; }
 .settings form.form-row { align-items: end; }
