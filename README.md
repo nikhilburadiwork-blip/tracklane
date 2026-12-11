@@ -63,6 +63,16 @@ The database enforces the rules itself:
 - **Unique issue numbers.**
 - **Every write runs in a transaction,** so a failure never leaves half-saved data.
 
+The app reads through a few small endpoints instead of downloading everything:
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/state` | workspace summary: settings, people, labels, projects and counts (no issues) |
+| `GET /api/issues` | one page of issues. Filters: `status`, `priority`, `assignee`, `label`, `project` (comma lists; `none` = not set), `q` (search), `open=1`. Also `groupBy`, `sort=updated`, `offset`, `limit` (50 by default, 200 at most). Returns `items`, `total` and per-group `counts`. |
+| `GET /api/issues/TRK-21/full` | one issue with its comments and history |
+| `GET /api/overview` | the Overview numbers and lists |
+| `GET /api/export` | everything as one JSON file (Settings → Download backup) |
+
 You can open the data in SSMS or Azure Data Studio, or query it directly:
 
 ```powershell
@@ -170,6 +180,7 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Issue page**: title and description that save as you type, a properties panel that stays in view, comments and change history
 - **Projects**: status, lead, target date, color, progress bar
 - **Settings**: your account and password, workspace name, issue ID prefix, members and their sign-in, labels, theme, backup download
+- **Loads only what's on screen**: lists and board columns load 50 issues at a time and fetch more as you scroll; search, filters, counts and the overview are worked out by the database
 - **Collapsible sidebar** (icon-only mode) with a database connection badge
 - **Light, dark or system theme**, and a responsive layout for phones
 
@@ -189,7 +200,7 @@ full-text indexes) can't go in a migration; run those by hand.
 |---|---|---|
 | **SQL Server must be running** | If the service is stopped the app shows "Database offline" and can't save. | Set the SQL Server service to start automatically. The server reconnects on the next request once it's back. |
 | **One request at a time** | The PowerShell server handles requests one after another. That's fine for one person, but slow for a team. | Move the API to Node.js (Express or Fastify) or ASP.NET Core with a connection pool. The frontend doesn't need to change. |
-| **Whole workspace loaded at once** | `/api/state` sends every issue. That's fast for a few thousand issues, then gets slow. | Add paginated endpoints (`/api/issues?status=todo&page=2`) and load issue details on demand. |
+| **Search uses `LIKE`** | Searching titles and descriptions scans the issues table. Fine for tens of thousands of issues. | Add a SQL Server full-text index (by hand; it can't run inside a migration) and switch the search to `CONTAINS`. |
 | **Localhost only, plain HTTP** | Other devices can't open it, and the session cookie isn't marked `Secure`. | Run behind IIS or a reverse proxy with HTTPS, then add `Secure` to the session cookie. |
 | **Lockout counter is in memory** | Restarting the server resets the wrong-password counter. | Store failed attempts in the database if that matters. |
 | **No automatic "undo" for a migration** | A migration that ran can't be reversed by the app. | Restore the backup taken just before it (in `Tracklane Backups\Before updates`), or write a new migration that reverses it. |

@@ -326,6 +326,14 @@ input[type=color] { width: 34px; height: 34px; padding: 2px; border: 1px solid v
 
 /* ============ Misc ============ */
 .empty { text-align: center; padding: 72px 16px; color: var(--muted); }
+/* Loading a page at a time (TRK-22) */
+.loading { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 72px 16px; color: var(--muted); font-size: 13px; }
+.spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+.more { display: flex; justify-content: center; padding: 14px 0 4px; }
+.col-body .more { padding: 4px 0; }
+.issues-body.stale { opacity: .55; transition: opacity .15s .15s; }   /* new results on the way; dims only if they take a moment */
 .empty h3 { font-family: var(--serif); font-weight: 500; font-size: 22px; color: var(--text); margin: 0 0 6px; }
 .empty .btn { margin-top: 16px; }
 #toasts { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 200; align-items: center; pointer-events: none; }
