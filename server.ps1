@@ -11,8 +11,10 @@
     1. $env:TRACKLANE_CONNECTION_STRING   full ADO.NET connection string (use for SQL logins)
     2. -SqlServer / -Database parameters   Windows authentication (default: localhost / Tracklane)
 
-  On first start the database and tables are created automatically. If ./data/db.json exists
-  (the old file storage) it is imported, otherwise ./seed.json is loaded as sample data.
+  On first start the database is created automatically. Tables come from the numbered files in
+  ./migrations, which run once each on every database (see "Database changes" in README.md).
+  If ./data/db.json exists (the old file storage) it is imported, otherwise ./seed.json is loaded
+  as sample data.
 #>
 param(
   [int]$Port = 3000,
@@ -47,109 +49,11 @@ $Schema = [ordered]@{
   comments = @{ Table = 'Comments'; Cols = [ordered]@{ kind = 'Kind'; issueId = 'IssueId'; authorId = 'AuthorId'; body = 'Body'; field = 'Field'; from = 'FromValue'; to = 'ToValue' } }
 }
 
-$SchemaSql = @(
-  @'
-IF OBJECT_ID(N'dbo.Meta') IS NULL CREATE TABLE dbo.Meta (
-  [Key]   nvarchar(50)  NOT NULL PRIMARY KEY,
-  [Value] nvarchar(400) NULL)
-'@,
-  @'
-IF OBJECT_ID(N'dbo.Members') IS NULL CREATE TABLE dbo.Members (
-  Id        nvarchar(40)  NOT NULL PRIMARY KEY,
-  Name      nvarchar(200) NOT NULL,
-  Color     nvarchar(20)  NULL,
-  CreatedAt bigint        NOT NULL,
-  UpdatedAt bigint        NOT NULL)
-'@,
-  @'
-IF OBJECT_ID(N'dbo.Labels') IS NULL CREATE TABLE dbo.Labels (
-  Id        nvarchar(40)  NOT NULL PRIMARY KEY,
-  Name      nvarchar(100) NOT NULL,
-  Color     nvarchar(20)  NULL,
-  CreatedAt bigint        NOT NULL,
-  UpdatedAt bigint        NOT NULL)
-'@,
-  @'
-IF OBJECT_ID(N'dbo.Projects') IS NULL CREATE TABLE dbo.Projects (
-  Id          nvarchar(40)  NOT NULL PRIMARY KEY,
-  Name        nvarchar(200) NOT NULL,
-  Description nvarchar(max) NULL,
-  Status      nvarchar(20)  NOT NULL CONSTRAINT DF_Projects_Status DEFAULT 'planned'
-              CONSTRAINT CK_Projects_Status CHECK (Status IN ('planned','in_progress','paused','completed')),
-  LeadId      nvarchar(40)  NULL CONSTRAINT FK_Projects_Lead REFERENCES dbo.Members(Id),
-  TargetDate  date          NULL,
-  Color       nvarchar(20)  NULL,
-  CreatedAt   bigint        NOT NULL,
-  UpdatedAt   bigint        NOT NULL)
-'@,
-  @'
-IF OBJECT_ID(N'dbo.Issues') IS NULL CREATE TABLE dbo.Issues (
-  Id          nvarchar(40)  NOT NULL PRIMARY KEY,
-  Number      int           NOT NULL CONSTRAINT UQ_Issues_Number UNIQUE,
-  Title       nvarchar(500) NOT NULL,
-  Description nvarchar(max) NULL,
-  Status      nvarchar(20)  NOT NULL CONSTRAINT DF_Issues_Status DEFAULT 'todo'
-              CONSTRAINT CK_Issues_Status CHECK (Status IN ('backlog','todo','in_progress','in_review','done','canceled')),
-  Priority    tinyint       NOT NULL CONSTRAINT DF_Issues_Priority DEFAULT 0
-              CONSTRAINT CK_Issues_Priority CHECK (Priority BETWEEN 0 AND 4),
-  AssigneeId  nvarchar(40)  NULL CONSTRAINT FK_Issues_Assignee REFERENCES dbo.Members(Id),
-  ProjectId   nvarchar(40)  NULL CONSTRAINT FK_Issues_Project  REFERENCES dbo.Projects(Id),
-  DueDate     date          NULL,
-  CreatorId   nvarchar(40)  NULL CONSTRAINT FK_Issues_Creator  REFERENCES dbo.Members(Id),
-  CreatedAt   bigint        NOT NULL,
-  UpdatedAt   bigint        NOT NULL,
-  INDEX IX_Issues_Status (Status),
-  INDEX IX_Issues_Assignee (AssigneeId),
-  INDEX IX_Issues_Project (ProjectId))
-'@,
-  @'
-IF OBJECT_ID(N'dbo.IssueLabels') IS NULL CREATE TABLE dbo.IssueLabels (
-  IssueId nvarchar(40) NOT NULL CONSTRAINT FK_IssueLabels_Issue REFERENCES dbo.Issues(Id) ON DELETE CASCADE,
-  LabelId nvarchar(40) NOT NULL CONSTRAINT FK_IssueLabels_Label REFERENCES dbo.Labels(Id) ON DELETE CASCADE,
-  CONSTRAINT PK_IssueLabels PRIMARY KEY (IssueId, LabelId))
-'@,
-  @'
-IF OBJECT_ID(N'dbo.Comments') IS NULL CREATE TABLE dbo.Comments (
-  Id        nvarchar(40)  NOT NULL PRIMARY KEY,
-  Kind      nvarchar(20)  NOT NULL CONSTRAINT DF_Comments_Kind DEFAULT 'comment'
-            CONSTRAINT CK_Comments_Kind CHECK (Kind IN ('comment','activity')),
-  IssueId   nvarchar(40)  NOT NULL CONSTRAINT FK_Comments_Issue  REFERENCES dbo.Issues(Id) ON DELETE CASCADE,
-  AuthorId  nvarchar(40)  NULL CONSTRAINT FK_Comments_Author REFERENCES dbo.Members(Id),
-  Body      nvarchar(max) NULL,
-  Field     nvarchar(40)  NULL,
-  FromValue nvarchar(200) NULL,
-  ToValue   nvarchar(200) NULL,
-  CreatedAt bigint        NOT NULL,
-  UpdatedAt bigint        NOT NULL,
-  INDEX IX_Comments_Issue (IssueId))
-'@,
-  # --- sign-in (TRK-24): accounts live on Members; passwords are PBKDF2 hashes, never plain text ---
-  @'
-IF COL_LENGTH('dbo.Members', 'Username') IS NULL ALTER TABLE dbo.Members ADD
-  Username           nvarchar(40)   NULL,
-  PasswordHash       varbinary(64)  NULL,
-  PasswordSalt       varbinary(32)  NULL,
-  PasswordIterations int            NULL,
-  Role               nvarchar(20)   NOT NULL CONSTRAINT DF_Members_Role DEFAULT 'member',
-  Active             bit            NOT NULL CONSTRAINT DF_Members_Active DEFAULT 1,
-  MustChangePassword bit            NOT NULL CONSTRAINT DF_Members_MustChange DEFAULT 0
-'@,
-  @'
-IF OBJECT_ID(N'CK_Members_Role') IS NULL ALTER TABLE dbo.Members ADD CONSTRAINT CK_Members_Role CHECK (Role IN ('admin','member'))
-'@,
-  @'
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_Members_Username')
-  CREATE UNIQUE INDEX UX_Members_Username ON dbo.Members (Username) WHERE Username IS NOT NULL
-'@,
-  @'
-IF OBJECT_ID(N'dbo.Sessions') IS NULL CREATE TABLE dbo.Sessions (
-  TokenHash varbinary(32) NOT NULL PRIMARY KEY,   -- SHA-256 of the cookie value; the cookie itself is never stored
-  MemberId  nvarchar(40)  NOT NULL CONSTRAINT FK_Sessions_Member REFERENCES dbo.Members(Id) ON DELETE CASCADE,
-  CreatedAt bigint        NOT NULL,
-  ExpiresAt bigint        NOT NULL,
-  INDEX IX_Sessions_Member (MemberId))
-'@
-)
+# Database changes live in ./migrations as numbered .sql files (see "Database changes" in README.md).
+# Each runs once, in its own transaction, and is recorded in dbo.SchemaVersions.
+$MigrationsDir  = Join-Path $Root 'migrations'
+$BeforeUpdates  = 'C:\Users\Public\Documents\Tracklane Backups\Before updates'   # backups taken before a migration runs
+$KeepBeforeUpdates = 10
 
 # ---------- database access ----------
 $ConnStr = $env:TRACKLANE_CONNECTION_STRING
@@ -197,9 +101,10 @@ function Test-DbLost {
 }
 
 # Runs SQL with named parameters. Returns rows (list of hashtables), a scalar, or nothing.
-function Invoke-Sql([string]$Sql, [hashtable]$Params = @{}, [switch]$Scalar, [switch]$NonQuery) {
+function Invoke-Sql([string]$Sql, [hashtable]$Params = @{}, [switch]$Scalar, [switch]$NonQuery, [int]$Timeout = 30) {
   $cmd = $script:conn.CreateCommand()
   $cmd.CommandText = $Sql
+  $cmd.CommandTimeout = $Timeout
   if ($script:tx) { $cmd.Transaction = $script:tx }
   foreach ($k in $Params.Keys) {
     $v = $Params[$k]
@@ -260,7 +165,96 @@ function Initialize-Database {
   }
   finally { $m.Close() }
   Open-Db
-  foreach ($stmt in $SchemaSql) { Invoke-Sql $stmt -NonQuery }
+}
+
+# ---------- migrations (TRK-21) ----------
+# Lists ./migrations/NNN-some-name.sql in version order, with a checksum of each file.
+function Get-Migrations {
+  if (-not (Test-Path $MigrationsDir)) { throw "The migrations folder is missing: $MigrationsDir" }
+  $seen = @{}
+  $list = foreach ($f in Get-ChildItem $MigrationsDir -Filter '*.sql' -File) {
+    if ($f.Name -notmatch '^(\d{3,})-[a-z0-9][a-z0-9-]*\.sql$') {
+      throw "Migration file '$($f.Name)' must be named like 003-add-something.sql (number, dash, lowercase words)."
+    }
+    $v = [int]$Matches[1]
+    if ($seen.ContainsKey($v)) { throw "Two migration files have number ${v}: $($seen[$v]) and $($f.Name)." }
+    $seen[$v] = $f.Name
+    # Line endings are normalized so a git CRLF/LF checkout doesn't look like an edit
+    $text = [IO.File]::ReadAllText($f.FullName).Replace("`r`n", "`n")
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
+    [pscustomobject]@{ Version = $v; Name = $f.Name; Text = $text; Checksum = $hash }
+  }
+  @($list | Sort-Object Version)
+}
+
+# Splits a script on lines that contain only GO, like SSMS and sqlcmd do.
+function Split-SqlBatches([string]$Text) {
+  @([regex]::Split($Text, '(?im)^[ \t]*GO[ \t]*;?[ \t]*$') | Where-Object { $_ -match '\S' -and ($_ -replace '(?m)^\s*--.*$', '') -match '\S' })
+}
+
+function Get-SchemaVersion { [int](Invoke-Sql 'SELECT ISNULL(MAX(Version), 0) FROM dbo.SchemaVersions' -Scalar) }
+
+# Brings the database up to date. Already-applied files must not change; new files run in
+# order, each in its own transaction, after a backup of a database that already holds data.
+function Invoke-Migrations {
+  Invoke-Sql @'
+IF OBJECT_ID(N'dbo.SchemaVersions') IS NULL CREATE TABLE dbo.SchemaVersions (
+  Version   int           NOT NULL PRIMARY KEY,
+  Name      nvarchar(200) NOT NULL,
+  Checksum  char(64)      NOT NULL,
+  AppliedAt datetime2(0)  NOT NULL CONSTRAINT DF_SchemaVersions_AppliedAt DEFAULT SYSUTCDATETIME(),
+  AppliedBy nvarchar(128) NOT NULL CONSTRAINT DF_SchemaVersions_AppliedBy DEFAULT SUSER_SNAME())
+'@ -NonQuery
+
+  # Only one server may update a database at a time
+  $got = [int](Invoke-Sql "DECLARE @r int; EXEC @r = sp_getapplock @Resource = 'Tracklane migrations', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 60000; SELECT @r" -Scalar -Timeout 90)
+  if ($got -lt 0) { throw 'Another Tracklane server is updating this database. Try again in a minute.' }
+  try {
+    $files   = Get-Migrations
+    $applied = @{}
+    foreach ($row in (Invoke-Sql 'SELECT Version, Name, Checksum FROM dbo.SchemaVersions')) { $applied[[int]$row.Version] = $row }
+
+    foreach ($v in $applied.Keys) {
+      $f = $files | Where-Object Version -eq $v
+      if (-not $f) { throw "The database has update $v ($($applied[$v].Name)) but this copy of Tracklane doesn't have that file. Use the newer version of the app." }
+      if ($f.Checksum -ne $applied[$v].Checksum) {
+        throw "$($f.Name) was changed after it ran on this database. Put the change in a new migration file instead, and restore the original file."
+      }
+    }
+
+    $pending = @($files | Where-Object { -not $applied.ContainsKey($_.Version) })
+    if (-not $pending) { return }
+    $latest = ($applied.Keys | Measure-Object -Maximum).Maximum
+    $early = $pending | Where-Object { $_.Version -lt $latest } | Select-Object -First 1
+    if ($early) { throw "$($early.Name) is numbered below update $latest, which already ran. Renumber it above $latest." }
+
+    # Back up first when there is data to lose (not on a brand-new, empty database)
+    if ($null -ne (Invoke-Sql "SELECT OBJECT_ID(N'dbo.Members')" -Scalar)) {
+      $db = $script:conn.Database
+      Write-Host "  Backing up $db before updating the database …" -ForegroundColor DarkGray
+      $out = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File (Join-Path $Root 'scripts\backup.ps1') -SqlServer $script:conn.DataSource -Database $db -Folder $BeforeUpdates -Keep $KeepBeforeUpdates 2>&1
+      if ($LASTEXITCODE -ne 0) {
+        throw "The backup before the update failed, so nothing was changed. $(($out | Select-Object -Last 1))"
+      }
+    }
+
+    foreach ($m in $pending) {
+      Write-Host "  Updating database: $($m.Name)" -ForegroundColor DarkGray
+      try {
+        Use-Tx {
+          foreach ($batch in Split-SqlBatches $m.Text) { Invoke-Sql $batch -NonQuery -Timeout 0 }
+          Invoke-Sql 'INSERT INTO dbo.SchemaVersions (Version, Name, Checksum) VALUES (@V, @N, @C)' @{ V = $m.Version; N = $m.Name; C = $m.Checksum } -NonQuery
+        } | Out-Null
+      }
+      catch {
+        $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
+        throw "$($m.Name) failed and was undone: $($e.Message)"
+      }
+    }
+  }
+  finally {
+    try { Invoke-Sql "EXEC sp_releaseapplock @Resource = 'Tracklane migrations', @LockOwner = 'Session'" -NonQuery } catch { }
+  }
 }
 
 function Get-Now { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
@@ -775,7 +769,7 @@ function Invoke-Api($ctx, [string[]]$parts) {
 
   if ($parts.Count -eq 2 -and $parts[1] -eq 'health') {
     $h = [ordered]@{ ok = $true }
-    if ($user) { $h.engine = 'SQL Server'; $h.version = $script:conn.ServerVersion; $h.server = $script:conn.DataSource; $h.database = $script:conn.Database }
+    if ($user) { $h.engine = 'SQL Server'; $h.version = $script:conn.ServerVersion; $h.server = $script:conn.DataSource; $h.database = $script:conn.Database; $h.schemaVersion = Get-SchemaVersion }
     return Send-Json $ctx 200 $h
   }
   if ($parts.Count -eq 3 -and $parts[1] -eq 'auth') {
@@ -833,6 +827,17 @@ catch {
   exit 1
 }
 
+try {
+  Invoke-Migrations
+}
+catch {
+  Write-Host ''
+  Write-Host "  Could not update the database: $($_.Exception.Message)" -ForegroundColor Red
+  Write-Host '  Tracklane did not start, so nothing runs against a half-updated database.'
+  Write-Host "  Backups taken before updates are in: $BeforeUpdates"
+  exit 1
+}
+
 if ([int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.Members' -Scalar) -eq 0) {
   if (Test-Path $Legacy) {
     Write-Host '  Importing existing data from data\db.json …'
@@ -858,7 +863,7 @@ catch {
 $url = "http://localhost:$Port/"
 Write-Host ''
 Write-Host "  Tracklane is running at $url" -ForegroundColor Green
-Write-Host "  Database: SQL Server $($script:conn.DataSource) / $($script:conn.Database)"
+Write-Host "  Database: SQL Server $($script:conn.DataSource) / $($script:conn.Database) (schema version $(Get-SchemaVersion))"
 Write-Host '  Press Ctrl+C to stop.'
 Write-Host ''
 if (-not $NoBrowser) { Start-Process $url }

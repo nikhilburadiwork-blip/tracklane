@@ -40,7 +40,7 @@ On first start the server:
 
 1. Connects with **Windows authentication**, so no password is stored anywhere.
 2. Creates the `Tracklane` database if it doesn't exist.
-3. Creates the tables if they don't exist.
+3. Creates or updates the tables by running any new files in `migrations/` (see [Database changes](#database-changes)).
 4. Loads data: if an old `data/db.json` exists it's imported (and renamed to `db.json.migrated`), otherwise `seed.json` is loaded.
 
 ### Tables
@@ -55,6 +55,7 @@ On first start the server:
 | `Issues` | issues (`AssigneeId`/`CreatorId` → `Members`, `ProjectId` → `Projects`) |
 | `IssueLabels` | many-to-many link between issues and labels |
 | `Comments` | comments and change history (`IssueId` → `Issues`, cascade delete) |
+| `SchemaVersions` | which migration files have run, with a checksum of each and when it ran |
 
 The database enforces the rules itself:
 - **Foreign keys** stop an issue pointing at a member or project that doesn't exist.
@@ -97,6 +98,41 @@ $env:TRACKLANE_CONNECTION_STRING = "Server=localhost;Database=Tracklane;User Id=
   `sqlcmd -S localhost -E -Q "RESTORE DATABASE Tracklane FROM DISK='<file>.bak' WITH REPLACE"`.
 
 To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane"` and restart the server.
+
+### Database changes
+
+Every change to the tables is a numbered SQL file in `migrations/`. When the server starts it runs
+the files that haven't run on this database yet, in number order, and records each one in
+`SchemaVersions`. The startup banner shows the current version (`schema version 2`).
+
+To change the database:
+
+1. Add a new file with the next number, e.g. `migrations/003-add-issue-estimate.sql`
+   (three or more digits, a dash, lowercase words).
+2. Write plain T-SQL. Separate steps with a line containing only `GO` when a later step uses
+   something an earlier one created (for example, add a column, `GO`, then fill it).
+3. Restart the server.
+
+What the server does for you:
+
+- **Backs up first.** Before running new files on a database that already holds data, it makes a
+  verified backup in `C:\Users\Public\Documents\Tracklane Backups\Before updates` (newest 10 kept).
+  If the backup fails, nothing is changed.
+- **All or nothing per file.** Each file runs in one transaction. If any step fails, the whole file
+  is undone, the server prints which file failed and why, and doesn't start. Files that ran before
+  it stay applied. Fix the file and restart.
+- **Applied files are locked.** Each file's checksum is stored. If a file that already ran is edited,
+  the server refuses to start: put the change in a new file instead. Line-ending changes (CRLF/LF)
+  don't count as edits.
+- **Safety checks.** It also refuses to start if the database has an update this copy of the app
+  doesn't have (you're running an older version), or if a new file is numbered below one that
+  already ran.
+- **One at a time.** A lock stops two servers from updating the same database at once.
+
+`001` and `002` describe the tables as they were before migrations existed. They're written to be
+harmless on a database that already has those tables, so existing databases are simply recorded
+as version 2. Statements SQL Server can't run inside a transaction (such as `ALTER DATABASE` or
+full-text indexes) can't go in a migration; run those by hand.
 
 ## Sign-in and permissions
 
@@ -156,7 +192,7 @@ To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane
 | **Whole workspace loaded at once** | `/api/state` sends every issue. That's fast for a few thousand issues, then gets slow. | Add paginated endpoints (`/api/issues?status=todo&page=2`) and load issue details on demand. |
 | **Localhost only, plain HTTP** | Other devices can't open it, and the session cookie isn't marked `Secure`. | Run behind IIS or a reverse proxy with HTTPS, then add `Secure` to the session cookie. |
 | **Lockout counter is in memory** | Restarting the server resets the wrong-password counter. | Store failed attempts in the database if that matters. |
-| **Schema changes are manual** | Tables are only created, never altered. | Add versioned migration scripts (a `SchemaVersion` table, or a tool like DbUp or Flyway). |
+| **No automatic "undo" for a migration** | A migration that ran can't be reversed by the app. | Restore the backup taken just before it (in `Tracklane Backups\Before updates`), or write a new migration that reverses it. |
 | **Backups need scheduling** | Without the scheduled task, a disk failure loses data. | Run `scripts\register-backup-task.ps1`, and use `-CopyTo` to keep copies off this PC. |
 
 ## Project layout
@@ -164,6 +200,7 @@ To reset to sample data, run `sqlcmd -S localhost -E -Q "DROP DATABASE Tracklane
 ```
 server.ps1        PowerShell HTTP server + JSON REST API (SQL Server storage)
 start.cmd         double-click launcher
+migrations/       numbered SQL files that create and change the tables (run once each, in order)
 scripts/
   backup.ps1                 verified .bak backup with rotation
   register-backup-task.ps1   nightly backup as a Windows scheduled task
