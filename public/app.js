@@ -96,6 +96,8 @@ const I = {
   rail: svg('<rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/>'),
   group: svg('<path d="M2.5 4h11M4.5 8h9M6.5 12h7"/>', 14),
   logout: svg('<path d="M6.5 2.5h-3v11h3M10 5l3 3-3 3M13 8H6"/>'),
+  eye: svg('<path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'),
+  eyeOff: svg('<path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/><path d="M2.5 13.5l11-11"/>'),
   alert: svg('<circle cx="8" cy="8" r="6"/><path d="M8 4.8v3.6"/><circle cx="8" cy="11" r=".4" fill="currentColor"/>'),
 };
 const LOGO = `<svg viewBox="0 0 20 20" width="22" height="22"><rect width="20" height="20" rx="5" fill="var(--accent)"/><path d="M5 13.5l4-7M9 13.5l4-7M13 13.5l2-3.5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>`;
@@ -883,9 +885,9 @@ function settingsPage() {
     <section class="card"><h2>Your account</h2>
       <p>Signed in as <b>${esc(S.user?.name || '')}</b> (<code>${esc(S.user?.username || '')}</code>) · ${roleName(S.user?.role)}</p>
       <form class="form-row" id="pw-form" autocomplete="off">
-        <label>Current password<input type="password" name="currentPassword" autocomplete="current-password" required></label>
-        <label>New password<input type="password" name="newPassword" autocomplete="new-password" minlength="8" required></label>
-        <label>Repeat new password<input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
+        <label>Current password${pwInput('name="currentPassword" autocomplete="current-password" required')}</label>
+        <label>New password${pwInput('name="newPassword" autocomplete="new-password" minlength="8" required')}</label>
+        <label>Repeat new password${pwInput('name="confirm" autocomplete="new-password" minlength="8" required')}</label>
         <button class="btn" type="submit">Change password</button>
       </form></section>
     <section class="card"><h2>Workspace</h2><p>${admin ? 'Changes save automatically.' : 'Only admins can change these.'}</p>
@@ -981,6 +983,7 @@ const actions = {
     if (m.active && !confirm(`Deactivate ${m.name}? They are signed out at once and can't sign in until reactivated. Their issues stay as they are.`)) return;
     mutate(() => api.update('members', m.id, { active: !m.active }), m.active ? `${m.name} deactivated` : `${m.name} reactivated`);
   },
+  'toggle-pw': (t) => togglePassword(t),
   'sign-out': async () => {
     try { await api.call('POST', '/api/auth/logout'); } catch (e) {}
     location.hash = ''; location.reload();
@@ -1095,6 +1098,22 @@ document.addEventListener('drop', (e) => {
 });
 
 // ---------- sign-in (TRK-24) ----------
+// A password box with an eye button that shows or hides what was typed.
+function pwInput(attrs) {
+  return `<span class="pw-wrap"><input type="password" ${attrs}>` +
+    `<button type="button" class="pw-eye" data-act="toggle-pw" aria-label="Show password" aria-pressed="false" title="Show password">${I.eye}</button></span>`;
+}
+function togglePassword(btn) {
+  const input = btn.parentElement.querySelector('input');
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  const label = show ? 'Hide password' : 'Show password';
+  btn.innerHTML = show ? I.eyeOff : I.eye;
+  btn.setAttribute('aria-pressed', String(show));
+  btn.setAttribute('aria-label', label); btn.title = label;
+  input.focus();
+  const end = input.value.length; input.setSelectionRange(end, end);
+}
 const AUTH_COPY = {
   login:  { title: 'Sign in to Tracklane', button: 'Sign in' },
   setup:  { title: 'Set up Tracklane', button: 'Create admin account',
@@ -1105,7 +1124,9 @@ const AUTH_COPY = {
 function authScreen(mode, notice = '') {
   S.db = null; closeModal(); closeMenu();
   const c = AUTH_COPY[mode];
-  const field = (name, label, type = 'text', extra = '') => `<label>${label}<input name="${name}" type="${type}" ${extra} required></label>`;
+  const field = (name, label, type = 'text', extra = '') => type === 'password'
+    ? `<label>${label}${pwInput(`name="${name}" ${extra} required`)}</label>`
+    : `<label>${label}<input name="${name}" type="${type}" ${extra} required></label>`;
   const fields = {
     login: field('username', 'Username', 'text', 'autocomplete="username" autocapitalize="off" spellcheck="false" autofocus') +
            field('password', 'Password', 'password', 'autocomplete="current-password"'),
