@@ -161,6 +161,7 @@ function Initialize-Database {
   try {
     $c = $m.CreateCommand()
     $c.CommandText = "IF DB_ID(N'$dbName') IS NULL CREATE DATABASE [$dbName]"
+    $c.CommandTimeout = 120   # creating a database can take longer than 30 s on a busy PC
     [void]$c.ExecuteNonQuery()
   }
   finally { $m.Close() }
@@ -334,6 +335,165 @@ function Get-State {
   $s = [ordered]@{ meta = (Get-Meta) }
   foreach ($col in $Schema.Keys) { $s[$col] = Get-Items $col }
   return $s
+}
+
+# ---------- paged reads (TRK-22) ----------
+# The app no longer downloads every issue. /api/state is a small workspace summary,
+# lists come from Find-Issues a page at a time, and pages ask only for what they show.
+$StatusOrder = @('backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled')
+$PageSize = 50; $MaxPageSize = 200
+$IssueFrom = 'dbo.Issues i LEFT JOIN dbo.Members am ON am.Id = i.AssigneeId LEFT JOIN dbo.Projects pr ON pr.Id = i.ProjectId'
+# How each list grouping orders issues (same order as the app shows the groups), and its group key
+$GroupOrderSql = @{
+  status   = "CASE i.Status WHEN 'backlog' THEN 0 WHEN 'todo' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'in_review' THEN 3 WHEN 'done' THEN 4 ELSE 5 END"
+  priority = 'CASE i.Priority WHEN 0 THEN 5 ELSE i.Priority END'
+  assignee = 'CASE WHEN am.Id IS NULL THEN 1 ELSE 0 END, am.CreatedAt, am.Id'
+  project  = 'CASE WHEN pr.Id IS NULL THEN 1 ELSE 0 END, pr.CreatedAt, pr.Id'
+}
+$GroupKeySql = @{
+  status   = 'i.Status'
+  priority = "'p' + CAST(i.Priority AS nvarchar(10))"
+  assignee = "ISNULL(i.AssigneeId, 'none')"
+  project  = "ISNULL(i.ProjectId, 'none')"
+}
+
+# Adds @prefix0, @prefix1 ... parameters and returns "@prefix0, @prefix1" for an IN (...) list.
+function Add-InList([hashtable]$p, [string]$prefix, $vals) {
+  $names = [System.Collections.Generic.List[string]]::new(); $n = 0
+  foreach ($v in @($vals)) { $k = "$prefix$n"; $n++; $p[$k] = $v; $names.Add("@$k") }
+  $names -join ', '
+}
+
+# Filters for a reference column where 'none' means "not set".
+function Add-RefFilter($where, [hashtable]$p, [string]$col, [string]$prefix, $vals) {
+  if (-not @($vals).Count) { return }
+  $ids = @($vals | Where-Object { $_ -ne 'none' })
+  $or = @()
+  if ($ids.Count) { $or += "i.$col IN ($(Add-InList $p $prefix $ids))" }
+  if (@($vals) -contains 'none') { $or += "i.$col IS NULL" }
+  $where.Add('(' + ($or -join ' OR ') + ')')
+}
+
+# Turns the issue filters into a WHERE clause; parameters go into $p.
+function Get-IssueWhere($f, [hashtable]$p) {
+  $w = [System.Collections.Generic.List[string]]::new()
+  if ($f.status.Count) { $w.Add("i.Status IN ($(Add-InList $p 'st' $f.status))") }
+  if ($f.priority.Count) { $w.Add("i.Priority IN ($(Add-InList $p 'pr' $f.priority))") }
+  Add-RefFilter $w $p 'AssigneeId' 'as' $f.assignee
+  Add-RefFilter $w $p 'ProjectId' 'pj' $f.project
+  if ($f.label.Count) { $w.Add("EXISTS (SELECT 1 FROM dbo.IssueLabels il WHERE il.IssueId = i.Id AND il.LabelId IN ($(Add-InList $p 'lb' $f.label)))") }
+  if ($f.open) { $w.Add("i.Status NOT IN ('done', 'canceled')") }
+  if ($f.q) {
+    # Escape LIKE wildcards so a search for "50%" means the text "50%"
+    $p['q'] = '%' + ($f.q -replace '([\[%_])', '[$1]') + '%'
+    $p['tk'] = [string](Get-Meta)['teamKey']
+    $w.Add("(i.Title LIKE @q OR i.Description LIKE @q OR CONCAT(@tk, '-', i.Number) LIKE @q)")
+  }
+  if ($w.Count) { ' WHERE ' + ($w -join ' AND ') } else { '' }
+}
+
+# Reads ?status=todo,done&priority=1&assignee=m1,none&label=..&project=..&q=..&open=1 from the URL.
+function Read-IssueFilters($qs) {
+  $list = { param($name) @(([string]$qs[$name]).Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+  @{
+    status   = @(& $list 'status' | Where-Object { $_ -in $StatusOrder })
+    priority = @(& $list 'priority' | Where-Object { $_ -match '^[0-4]$' } | ForEach-Object { [int]$_ })
+    assignee = @(& $list 'assignee')
+    label    = @(& $list 'label')
+    project  = @(& $list 'project')
+    q        = ([string]$qs['q']).Trim()
+    open     = $qs['open'] -eq '1'
+  }
+}
+
+function Add-LabelIds($items) {
+  if (-not $items.Count) { return }
+  $p = @{}; $by = @{}
+  foreach ($it in $items) { $by[$it['id']] = $it }
+  $in = Add-InList $p 'i' @($by.Keys)
+  foreach ($l in (Invoke-Sql "SELECT IssueId, LabelId FROM dbo.IssueLabels WHERE IssueId IN ($in)" $p)) {
+    $x = $by[$l['IssueId']]; $x['labelIds'] = @($x['labelIds']) + $l['LabelId']
+  }
+}
+
+# One page of issues: @{ items; total; offset; limit; counts (per group, for the whole result) }.
+function Find-Issues($f, [string]$GroupBy = 'none', [string]$Sort = 'priority', [int]$Offset = 0, [int]$Limit = $PageSize) {
+  if (-not $GroupOrderSql.ContainsKey($GroupBy)) { $GroupBy = 'none' }
+  $Limit = [Math]::Max(1, [Math]::Min($MaxPageSize, $Limit)); $Offset = [Math]::Max(0, $Offset)
+  $p = @{}; $where = Get-IssueWhere $f $p
+  $order = if ($Sort -eq 'updated') { 'i.UpdatedAt DESC, i.Number DESC' }
+           else { 'CASE i.Priority WHEN 0 THEN 5 ELSE i.Priority END, i.UpdatedAt DESC, i.Number DESC' }
+  if ($GroupBy -ne 'none') { $order = "$($GroupOrderSql[$GroupBy]), $order" }
+  $p['off'] = $Offset; $p['lim'] = $Limit
+  $items = [System.Collections.Generic.List[object]]::new()
+  foreach ($r in (Invoke-Sql "SELECT i.* FROM $IssueFrom$where ORDER BY $order OFFSET @off ROWS FETCH NEXT @lim ROWS ONLY" $p)) { $items.Add((ConvertTo-Item 'issues' $r)) }
+  Add-LabelIds $items
+  $res = [ordered]@{ items = $items; total = 0; offset = $Offset; limit = $Limit; counts = [ordered]@{} }
+  if ($GroupBy -eq 'none') { $res.total = [int](Invoke-Sql "SELECT COUNT(*) FROM $IssueFrom$where" $p -Scalar) }
+  else {
+    foreach ($r in (Invoke-Sql "SELECT $($GroupKeySql[$GroupBy]) AS k, COUNT(*) AS n FROM $IssueFrom$where GROUP BY $($GroupKeySql[$GroupBy])" $p)) {
+      $res.counts[[string]$r['k']] = [int]$r['n']; $res.total += [int]$r['n']
+    }
+  }
+  return $res
+}
+
+# Finds an issue by id or by its key (e.g. TRK-21).
+function Resolve-IssueRef([string]$Ref) {
+  if ($Ref -match '^([A-Za-z0-9]+)-(\d+)$' -and $Matches[1] -eq [string](Get-Meta)['teamKey']) {
+    $id = Invoke-Sql 'SELECT Id FROM dbo.Issues WHERE Number = @N' @{ N = [int]$Matches[2] } -Scalar
+    if ($id) { return Get-Item 'issues' $id }
+    return $null
+  }
+  Get-Item 'issues' $Ref
+}
+
+# An issue with its comments and change history, for the issue page.
+function Get-IssueDetail([string]$Ref) {
+  $i = Resolve-IssueRef $Ref
+  if (-not $i) { return $null }
+  $feed = foreach ($r in (Invoke-Sql 'SELECT * FROM dbo.Comments WHERE IssueId = @Id ORDER BY CreatedAt, Id' @{ Id = $i['id'] })) { ConvertTo-Item 'comments' $r }
+  [ordered]@{ issue = $i; comments = @($feed) }
+}
+
+# Small workspace summary the app loads at start and after every change.
+function Get-Workspace {
+  $s = [ordered]@{ meta = (Get-Meta) }
+  foreach ($col in 'members', 'labels', 'projects') { $s[$col] = Get-Items $col }
+  $st = [ordered]@{ projects = [ordered]@{}; memberOpen = [ordered]@{}; labelUse = [ordered]@{} }
+  foreach ($r in (Invoke-Sql "SELECT ProjectId AS k, SUM(CASE WHEN Status <> 'canceled' THEN 1 ELSE 0 END) AS total, SUM(CASE WHEN Status = 'done' THEN 1 ELSE 0 END) AS done FROM dbo.Issues WHERE ProjectId IS NOT NULL GROUP BY ProjectId")) {
+    $st.projects[$r['k']] = @{ total = [int]$r['total']; done = [int]$r['done'] }
+  }
+  foreach ($r in (Invoke-Sql "SELECT AssigneeId AS k, COUNT(*) AS n FROM dbo.Issues WHERE AssigneeId IS NOT NULL AND Status NOT IN ('done', 'canceled') GROUP BY AssigneeId")) {
+    $st.memberOpen[$r['k']] = [int]$r['n']
+  }
+  foreach ($r in (Invoke-Sql 'SELECT LabelId AS k, COUNT(*) AS n FROM dbo.IssueLabels GROUP BY LabelId')) { $st.labelUse[$r['k']] = [int]$r['n'] }
+  $s['stats'] = $st
+  return $s
+}
+
+# Numbers and short lists for the Overview page.
+function Get-Overview($User) {
+  $weekAgo = (Get-Now) - 7 * 86400000
+  $t = (Invoke-Sql @'
+SELECT COUNT(*) AS total,
+  ISNULL(SUM(CASE WHEN Status NOT IN ('done','canceled') THEN 1 ELSE 0 END), 0) AS openN,
+  ISNULL(SUM(CASE WHEN Status = 'in_progress' THEN 1 ELSE 0 END), 0) AS inProgress,
+  ISNULL(SUM(CASE WHEN Status = 'done' AND UpdatedAt >= @W THEN 1 ELSE 0 END), 0) AS doneWeek,
+  ISNULL(SUM(CASE WHEN Status NOT IN ('done','canceled') AND DueDate < CAST(GETDATE() AS date) THEN 1 ELSE 0 END), 0) AS overdue
+FROM dbo.Issues
+'@ @{ W = $weekAgo })[0]
+  $o = [ordered]@{ total = [int]$t['total']; open = [int]$t['openN']; inProgress = [int]$t['inProgress']; doneWeek = [int]$t['doneWeek']; overdue = [int]$t['overdue'] }
+  $o.byStatus = [ordered]@{}; $o.byPriority = [ordered]@{}
+  foreach ($r in (Invoke-Sql 'SELECT Status AS k, COUNT(*) AS n FROM dbo.Issues GROUP BY Status')) { $o.byStatus[$r['k']] = [int]$r['n'] }
+  foreach ($r in (Invoke-Sql "SELECT Priority AS k, COUNT(*) AS n FROM dbo.Issues WHERE Status NOT IN ('done','canceled') GROUP BY Priority")) { $o.byPriority[[string]$r['k']] = [int]$r['n'] }
+  $o.mine = (Find-Issues @{ status = @(); priority = @(); assignee = @($User.id); label = @(); project = @(); q = ''; open = $true } 'none' 'priority' 0 6).items
+  $o.recent = @(foreach ($r in (Invoke-Sql 'SELECT TOP 8 c.*, i.Number AS IssueNumber, i.Title AS IssueTitle FROM dbo.Comments c JOIN dbo.Issues i ON i.Id = c.IssueId ORDER BY c.CreatedAt DESC, c.Id DESC')) {
+    $c = ConvertTo-Item 'comments' $r
+    $c['issue'] = [ordered]@{ id = $r['IssueId']; number = $r['IssueNumber']; title = $r['IssueTitle'] }
+    $c
+  })
+  return $o
 }
 
 function Set-IssueLabels([string]$IssueId, $LabelIds) {
@@ -746,7 +906,12 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
 # ---------- API ----------
 #   GET    /api/health           database connection info (details only when signed in)
 #   /api/auth/...                sign-in, see Invoke-Auth
-#   GET    /api/state            whole workspace
+#   GET    /api/state            workspace summary: meta, members, labels, projects, counts (no issues)
+#   GET    /api/issues           one page of issues: ?status=&priority=&assignee=&label=&project=
+#                                &q=&open=1&groupBy=status|priority|assignee|project&sort=updated&offset=&limit=
+#   GET    /api/issues/{id|KEY}/full   one issue with its comments and history
+#   GET    /api/overview         numbers and short lists for the Overview page
+#   GET    /api/export           everything, as one JSON file (Download backup)
 #   PATCH  /api/meta             workspace settings (admin)
 #   POST   /api/members/{id}/password   set a temporary password (admin)
 #   GET    /api/{collection}
@@ -780,10 +945,33 @@ function Invoke-Api($ctx, [string[]]$parts) {
   if (-not $user) { return Send-Json $ctx 401 @{ error = 'Please sign in.' } }
   if ($user.mustChangePassword) { return Send-Json $ctx 403 @{ error = 'Please choose a new password first.' } }
 
-  if ($parts.Count -eq 2 -and $parts[1] -eq 'state' -and $method -eq 'GET') {
-    $s = Get-State
-    $s.meta['currentUserId'] = $user.id   # "me" is whoever is signed in
-    return Send-Json $ctx 200 $s
+  if ($method -eq 'GET' -and $parts.Count -eq 2) {
+    switch ($parts[1]) {
+      'state' {
+        $s = Get-Workspace
+        $s.meta['currentUserId'] = $user.id   # "me" is whoever is signed in
+        return Send-Json $ctx 200 $s
+      }
+      'export' {
+        # Everything, for "Download backup"
+        $s = Get-State
+        $s.meta['currentUserId'] = $user.id
+        return Send-Json $ctx 200 $s
+      }
+      'overview' { return Send-Json $ctx 200 (Get-Overview $user) }
+      'issues' {
+        $qs = $req.QueryString
+        $limit = 0; $offset = 0
+        if (-not [int]::TryParse([string]$qs['limit'], [ref]$limit)) { $limit = $PageSize }
+        [void][int]::TryParse([string]$qs['offset'], [ref]$offset)
+        return Send-Json $ctx 200 (Find-Issues (Read-IssueFilters $qs) ([string]$qs['groupBy']) ([string]$qs['sort']) $offset $limit)
+      }
+    }
+  }
+  if ($method -eq 'GET' -and $parts.Count -eq 4 -and $parts[1] -eq 'issues' -and $parts[3] -eq 'full') {
+    $d = Get-IssueDetail $parts[2]
+    if (-not $d) { return Send-Json $ctx 404 @{ error = 'Issue not found' } }
+    return Send-Json $ctx 200 $d
   }
   if ($parts.Count -eq 2 -and $parts[1] -eq 'meta' -and $method -eq 'PATCH') {
     if ($user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = 'Only admins can change workspace settings.' } }

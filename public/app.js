@@ -10,7 +10,6 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const store = (k, v) => { try { v === undefined ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} };
 const load = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } };
-const DAY = 864e5;
 
 const S = {
   db: null,
@@ -48,12 +47,12 @@ const isOpen = (i) => i.status !== 'done' && i.status !== 'canceled';
 
 const me = () => S.user?.id ?? S.db.meta.currentUserId;   // the signed-in person (TRK-24)
 const isAdmin = () => S.user?.role === 'admin';
-const byId = (col, id) => (id ? S.db[col].find((x) => x.id === id) : undefined);
+// Issues are loaded a page at a time (TRK-22); every issue the app has seen is kept here by id.
+const issueCache = new Map();
+const remember = (list) => { for (const i of list || []) issueCache.set(i.id, i); return list; };
+const byId = (col, id) => (!id ? undefined : col === 'issues' ? issueCache.get(id) : S.db[col].find((x) => x.id === id));
 const member = (id) => byId('members', id);
 const issueKey = (i) => `${S.db.meta.teamKey}-${i.number}`;
-const findIssueByKey = (k) => S.db.issues.find((i) => issueKey(i).toLowerCase() === String(k).toLowerCase());
-const prioRank = (p) => (p === 0 ? 5 : p);
-const cmpIssues = (a, b) => prioRank(a.priority) - prioRank(b.priority) || b.updatedAt - a.updatedAt;
 
 function relTime(ms) {
   const d = (Date.now() - ms) / 1000;
@@ -145,6 +144,17 @@ const api = {
     return res.status === 204 ? null : res.json();
   },
   state: () => api.call('GET', '/api/state'),
+  /** One page of issues. Arrays become comma lists; empty values are left out. */
+  issues: async (params) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      const s = Array.isArray(v) ? v.join(',') : v === true ? '1' : v ?? '';
+      if (s !== '' && v !== false) qs.set(k, s);
+    }
+    const r = await api.call('GET', '/api/issues?' + qs);
+    remember(r.items);
+    return r;
+  },
   create: (col, data) => api.call('POST', `/api/${col}`, data),
   update: (col, id, data) => saveWithConflictCheck(col, id, data),
   remove: (col, id) => api.call('DELETE', `/api/${col}/${id}`),
@@ -215,11 +225,46 @@ function askConflict(col, current, mine) {
   });
 }
 
-/** Run a write, reload state, re-render. */
+// ---------- data for the current page (TRK-22) ----------
+// Each page asks viewData() for what it shows. The first call starts loading and returns
+// null (the page shows "Loading…"); when the data arrives the page is drawn again.
+// Pages of the same kind (e.g. the issue list with different filters) keep showing the
+// previous data while the new data loads, so typing in the search box doesn't flicker.
+const V = { sig: null, kind: null, data: null, error: null, loader: null, seq: 0, loading: false };
+function viewData(kind, sig, loader) {
+  if (V.sig !== sig) {
+    if (V.kind !== kind) { V.data = null; V.error = null; }
+    V.sig = sig; V.kind = kind; V.loader = loader;
+    fetchView(true);
+  }
+  return V.data;
+}
+async function fetchView(redraw) {
+  const my = ++V.seq;
+  V.loading = true;
+  try {
+    const d = await V.loader(!redraw);   // loader(true) = reloading the same page after a change
+    if (my !== V.seq) return;
+    V.data = d; V.error = null;
+  } catch (e) {
+    if (my !== V.seq) return;
+    V.error = e; V.data = null;
+  } finally { if (my === V.seq) V.loading = false; }
+  if (redraw) { if ($('#issues-body')) refreshIssues(false); else render(); }
+}
+/** Load the current page's data again (after a change), keeping what's on screen until it arrives. */
+const refreshView = () => (V.loader ? fetchView(false) : Promise.resolve());
+const loadingHtml = () => `<div class="loading" role="status"><span class="spinner"></span>Loading…</div>`;
+function loadErrorHtml(what) {
+  return `<div class="empty"><h3>Couldn't load ${what}</h3><p>${esc(V.error?.message || '')}</p><button class="btn" data-act="retry">Try again</button></div>`;
+}
+
+/** Run a write, reload the workspace summary and the current page, re-render. */
 async function mutate(fn, okMsg) {
   try {
     const r = await fn();
     S.db = await api.state();
+    await refreshView();
     render();
     if (okMsg) toast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
     return r ?? true;
@@ -239,7 +284,7 @@ async function refreshHealth() {
   showOffline(S.health);
   if (S.health.ok && wasDown && S.db) {
     // Back online: reload so the screen matches what is really saved.
-    try { S.db = await api.state(); toast('Reconnected to the database'); } catch (e) {}
+    try { S.db = await api.state(); await refreshView(); toast('Reconnected to the database'); } catch (e) {}
   }
   if (JSON.stringify(S.health) !== before && S.db) render();
 }
@@ -300,19 +345,20 @@ window.addEventListener('hashchange', () => {
 function render() {
   if (!S.db) return;
   const r = parseRoute();
-  S.ctx = { base: () => true, defaults: {} };
+  S.ctx = { query: {}, defaults: {} };
   const main = page(r);
   $('#app').className = S.rail ? 'rail' : '';
   $('#app').innerHTML = `<aside class="sidebar ${S.navOpen ? 'open' : ''}">${sidebar(r)}</aside><div class="scrim" data-act="close-nav"></div><main>${main}</main>`;
   const t = $('#f-title'); if (t) autosize(t);
   const d = $('#f-desc'); if (d) autosize(d);
   updateCount();
+  watchMore();
   document.title = pageTitle(r) + ' · Tracklane';
 }
 function page(r) {
   switch (r.name) {
     case 'overview': return overviewPage();
-    case 'my-issues': return issuesPage({ key: 'my', title: 'My issues', subtitle: 'Issues assigned to you.', base: (i) => i.assigneeId === me(), defaults: { assigneeId: me() } });
+    case 'my-issues': return issuesPage({ key: 'my', title: 'My issues', subtitle: 'Issues assigned to you.', query: { assignee: [me()] }, defaults: { assigneeId: me() } });
     case 'issues': return issuesPage({ key: 'all', title: 'Issues', subtitle: `All issues in ${esc(S.db.meta.workspace)}.` });
     case 'projects': return r.arg ? projectPage(r.arg) : projectsPage();
     case 'issue': return issuePage(r.arg);
@@ -321,7 +367,7 @@ function page(r) {
   }
 }
 function pageTitle(r) {
-  if (r.name === 'issue') { const i = findIssueByKey(r.arg); return i ? `${issueKey(i)} ${i.title}` : 'Issue'; }
+  if (r.name === 'issue') { const i = V.kind === 'issue' ? V.data?.issue : null; return i ? `${issueKey(i)} ${i.title}` : 'Issue'; }
   if (r.name === 'projects' && r.arg) return byId('projects', r.arg)?.name || 'Project';
   return { overview: 'Overview', 'my-issues': 'My issues', issues: 'Issues', projects: 'Projects', settings: 'Settings' }[r.name] || 'Tracklane';
 }
@@ -332,7 +378,7 @@ const notFound = (msg) => `<div class="empty"><h3>${esc(msg)}</h3><p>It may have
 function sidebar(r) {
   const nav = (href, icon, label, active, count = '') =>
     `<a class="nav ${active ? 'on' : ''}" href="${href}" title="${label}">${icon}<span class="nav-text">${label}</span>${count !== '' ? `<span class="nav-count">${count}</span>` : ''}</a>`;
-  const myOpen = S.db.issues.filter((i) => i.assigneeId === me() && isOpen(i)).length;
+  const myOpen = S.db.stats.memberOpen[me()] || 0;
   const projects = S.db.projects.filter((p) => p.status !== 'completed');
   const h = S.health;
   const dbBadge = h?.ok
@@ -371,9 +417,8 @@ const projChip = (i) => { const p = byId('projects', i.projectId); return p ? `<
 const dueChip = (i) => (i.dueDate ? `<span class="due ${isOverdue(i.dueDate) && isOpen(i) ? 'overdue' : ''}" title="Due date">${I.cal}${fmtDue(i.dueDate)}</span>` : '');
 const pstatusChip = (s) => { const x = PSTATUS_MAP[s] || PSTATUS[0]; return `<span class="pstatus"><i style="background:${x.color}"></i>${x.name}</span>`; };
 function projStats(pid) {
-  const is = S.db.issues.filter((i) => i.projectId === pid && i.status !== 'canceled');
-  const done = is.filter((i) => i.status === 'done').length;
-  return { total: is.length, done, pct: is.length ? Math.round((done * 100) / is.length) : 0 };
+  const { total = 0, done = 0 } = S.db.stats.projects[pid] || {};
+  return { total, done, pct: total ? Math.round((done * 100) / total) : 0 };
 }
 
 function issueRow(i, compact = false) {
@@ -399,20 +444,54 @@ const FILTERS = [
 ];
 const hasFilters = () => FILTERS.some((x) => S.filters[x.key].length) || !!S.filters.q.trim();
 
-function filteredIssues() {
-  const f = S.filters, q = f.q.trim().toLowerCase();
-  return S.db.issues.filter(S.ctx.base).filter((i) =>
-    (!f.status.length || f.status.includes(i.status)) &&
-    (!f.priority.length || f.priority.includes(i.priority)) &&
-    (!f.assignee.length || f.assignee.includes(i.assigneeId || 'none')) &&
-    (!f.label.length || (i.labelIds || []).some((l) => f.label.includes(l))) &&
-    (!f.project.length || f.project.includes(i.projectId || 'none')) &&
-    (!q || i.title.toLowerCase().includes(q) || issueKey(i).toLowerCase().includes(q) || (i.description || '').toLowerCase().includes(q))
-  ).sort(cmpIssues);
+// The server filters, sorts and pages the issues (TRK-22). A page's own scope (e.g. "assigned
+// to me") and the filter bar both apply: where both pick values for the same field, only
+// values in both count; if none are, nothing matches.
+const PAGE = 50;
+const NOTHING = '~none~';
+function both(scope = [], picked = []) {
+  if (!scope.length) return picked;
+  if (!picked.length) return scope;
+  const x = scope.filter((v) => picked.includes(v));
+  return x.length ? x : [NOTHING];
+}
+function issueQuery() {
+  const f = S.filters, s = S.ctx.query || {};
+  return {
+    status: both(s.status, f.status), priority: both(s.priority, f.priority), assignee: both(s.assignee, f.assignee),
+    label: both(s.label, f.label), project: both(s.project, f.project), q: f.q.trim(),
+  };
+}
+/** Loads at least `want` issues (in pages of up to 200), so a refresh keeps what was already scrolled in. */
+async function loadIssues(params, want = PAGE) {
+  const items = []; let r;
+  do {
+    r = await api.issues({ ...params, offset: items.length, limit: Math.min(200, Math.max(PAGE, want - items.length)) });
+    items.push(...r.items);
+  } while (items.length < want && items.length < r.total && r.items.length);
+  return { ...r, items };
+}
+/** The data for the issue list or board on screen: { items, total, counts } or, for the board, { cols }. */
+function issuesData() {
+  const q = issueQuery();
+  const kind = 'issues:' + S.listKey + ':' + S.view;
+  const sig = JSON.stringify([kind, q, S.view === 'list' ? S.groupBy : '']);
+  if (S.view === 'board') {
+    return viewData(kind, sig, async (refresh) => {
+      const prev = refresh ? V.data?.cols : null;
+      const cols = {};
+      await Promise.all(STATUSES.map(async (s) => {
+        const st = both(q.status, [s.id]);
+        cols[s.id] = st[0] === NOTHING ? { items: [], total: 0 } : await loadIssues({ ...q, status: st }, prev?.[s.id]?.items.length || PAGE);
+      }));
+      return { cols };
+    });
+  }
+  return viewData(kind, sig, (refresh) => loadIssues({ ...q, groupBy: S.groupBy }, refresh ? V.data?.items.length || PAGE : PAGE));
 }
 
-function issuesPage({ key, title, subtitle = '', base = () => true, defaults = {}, headerExtra = '', crumbs = '', titleIcon = '' }) {
-  S.ctx = { base, defaults };
+function issuesPage({ key, title, subtitle = '', query = {}, defaults = {}, headerExtra = '', crumbs = '', titleIcon = '' }) {
+  S.ctx = { query, defaults };
   if (S.listKey !== key) { S.filters = emptyFilters(); S.listKey = key; }
   return `
   <header class="page-head">
@@ -465,35 +544,69 @@ const GROUPINGS = {
 const currentGroups = () => (GROUPINGS[S.groupBy] || GROUPINGS.status).groups();
 
 function issuesBody() {
-  const list = filteredIssues();
-  if (S.view === 'board') return boardHtml(list);
-  const groups = currentGroups().map((g, ix) => ({ g, ix, items: list.filter(g.match) })).filter((x) => x.items.length);
-  if (!groups.length) return emptyIssues();
-  return groups.map(({ g, ix, items }) => {
+  const d = issuesData();
+  if (!d) return V.error ? loadErrorHtml('issues') : loadingHtml();
+  if (S.view === 'board') return boardHtml(d.cols);
+  if (!d.total) return emptyIssues();
+  // Issues arrive in group order, so a group shows once its first issues are loaded; its count is the full count.
+  const groups = currentGroups().map((g, ix) => ({ g, ix, items: d.items.filter(g.match), n: S.groupBy === 'none' ? d.total : d.counts[g.key] || 0 })).filter((x) => x.items.length);
+  const left = d.total - d.items.length;
+  return groups.map(({ g, ix, items, n }) => {
     const ck = S.groupBy + ':' + g.key;
     return `
     <div class="group">
       <div class="group-head" data-act="toggle-group" data-key="${esc(ck)}">
         <span class="caret ${S.collapsed[ck] ? 'closed' : ''}">${I.chev}</span>${g.icon}
-        <span>${esc(g.name)}</span><span class="cnt">${items.length}</span><span class="spacer"></span>
+        <span>${esc(g.name)}</span><span class="cnt">${n}</span><span class="spacer"></span>
         <button class="ib sm" data-act="new-issue" data-group="${ix}" title="New issue in ${esc(g.name)}">${I.plus}</button>
       </div>
       ${S.collapsed[ck] ? '' : items.map((i) => issueRow(i)).join('')}
     </div>`;
-  }).join('');
+  }).join('') + (left > 0 ? moreHtml(left) : '');
+}
+const moreHtml = (left, status = '') =>
+  `<div class="more" ${status ? `data-col="${status}"` : 'data-more="list"'}><button class="btn ghost sm" data-act="load-more" ${status ? `data-status="${status}"` : ''}>Show ${Math.min(left, PAGE)} more <span class="muted">(${left} left)</span></button></div>`;
+
+/** Loads the next page of the list, or of one board column, and adds it to what's on screen. */
+async function loadMore(status = '') {
+  const d = V.data, sig = V.sig;
+  const target = status ? d?.cols?.[status] : d;
+  if (!target || target.items.length >= target.total || target.busy) return;
+  target.busy = true;
+  try {
+    const q = issueQuery();
+    const r = await api.issues(status ? { ...q, status: both(q.status, [status]), offset: target.items.length, limit: PAGE }
+      : { ...q, groupBy: S.groupBy, offset: target.items.length, limit: PAGE });
+    if (V.sig !== sig) return;   // the filters changed meanwhile
+    const have = new Set(target.items.map((i) => i.id));   // an issue can move between pages if it changed meanwhile
+    target.items.push(...r.items.filter((i) => !have.has(i.id)));
+    target.total = r.total; if (r.counts) target.counts = r.counts;
+  } catch (e) { toast('Error: ' + e.message, true); return; }
+  finally { target.busy = false; }
+  refreshIssues(false);
+}
+// Loads more automatically when the end of the list scrolls into view.
+const moreObserver = 'IntersectionObserver' in window
+  ? new IntersectionObserver((entries) => { for (const e of entries) if (e.isIntersecting) loadMore(e.target.dataset.col || ''); }, { rootMargin: '400px' })
+  : null;
+function watchMore() {
+  if (!moreObserver) return;
+  moreObserver.disconnect();
+  $$('.more').forEach((el) => moreObserver.observe(el));
 }
 function emptyIssues() {
   return hasFilters()
     ? `<div class="empty"><h3>No matching issues</h3><p>Try changing or clearing your filters.</p><button class="btn" data-act="clear-filters">Clear filters</button></div>`
     : `<div class="empty"><h3>No issues here yet</h3><p>Create an issue to start tracking work.</p><button class="btn primary" data-act="new-issue">${I.plus} New issue</button></div>`;
 }
-function boardHtml(list) {
+function boardHtml(cols) {
   return `<div class="board">${STATUSES.map((s) => {
-    const items = list.filter((i) => i.status === s.id);
+    const c = cols[s.id] || { items: [], total: 0 };
+    const left = c.total - c.items.length;
     return `<div class="col" data-status="${s.id}">
-      <div class="col-head">${statusIcon(s.id)}<span>${s.name}</span><span class="cnt">${items.length}</span><span class="spacer"></span>
+      <div class="col-head">${statusIcon(s.id)}<span>${s.name}</span><span class="cnt">${c.total}</span><span class="spacer"></span>
         <button class="ib sm" data-act="new-issue" data-status="${s.id}" title="New issue">${I.plus}</button></div>
-      <div class="col-body">${items.map(cardHtml).join('')}</div></div>`;
+      <div class="col-body">${c.items.map(cardHtml).join('')}${left > 0 ? moreHtml(left, s.id) : ''}</div></div>`;
   }).join('')}</div>`;
 }
 function cardHtml(i) {
@@ -507,20 +620,34 @@ function cardHtml(i) {
 function refreshIssues(withFilters = true) {
   const body = $('#issues-body'); if (!body) return;
   body.innerHTML = issuesBody();
+  body.classList.toggle('stale', V.loading && !!V.data);
   if (withFilters) { const fb = $('.filters'); if (fb) fb.outerHTML = filterBar(); }
   updateCount();
+  watchMore();
 }
 function updateCount() {
   const c = $('#issue-count'); if (!c) return;
-  const n = filteredIssues().length; c.textContent = `${n} issue${n === 1 ? '' : 's'}`;
+  const d = V.kind?.startsWith('issues:') ? V.data : null;
+  if (!d) { c.textContent = ''; return; }
+  const n = d.cols ? Object.values(d.cols).reduce((a, x) => a + x.total, 0) : d.total;
+  c.textContent = `${n} issue${n === 1 ? '' : 's'}`;
 }
 
 // ---------- issue detail ----------
 function issuePage(key) {
-  const iss = findIssueByKey(key);
-  if (!iss) return notFound('Issue not found');
+  const d = viewData('issue', 'issue:' + key.toLowerCase(), async () => {
+    const r = await api.call('GET', `/api/issues/${encodeURIComponent(key)}/full`);
+    remember([r.issue]);
+    return r;
+  });
+  if (!d) {
+    if (V.error?.status === 404) return notFound('Issue not found');
+    return `<header class="page-head slim"><div class="page-head-row">${navToggle()}<nav class="crumbs"><a href="#/issues">Issues</a>${I.chevR}<span class="cur">${esc(key)}</span></nav></div></header>
+      ${V.error ? loadErrorHtml('this issue') : loadingHtml()}`;
+  }
+  const iss = byId('issues', d.issue.id) || d.issue;
   const proj = byId('projects', iss.projectId);
-  const feed = S.db.comments.filter((c) => c.issueId === iss.id).sort((a, b) => a.createdAt - b.createdAt);
+  const feed = d.comments;
   return `
   <header class="page-head slim"><div class="page-head-row">${navToggle()}
     <nav class="crumbs"><a href="#/issues">Issues</a>${proj ? `${I.chevR}<a href="#/projects/${proj.id}">${esc(proj.name)}</a>` : ''}${I.chevR}<span class="cur">${issueKey(iss)}</span></nav>
@@ -719,7 +846,7 @@ function openPalette() {
   openModal(`<div class="pal-input-wrap">${I.search}<input id="pal-input" placeholder="Type a command or search issues…" autocomplete="off"></div>
     <div class="pal-list" id="pal-list"></div>
     <div class="pal-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> to navigate</span><span><kbd>Enter</kbd> to select</span><span><kbd>Esc</kbd> to close</span></div>`, 'modal-pal');
-  S.pal = { active: 0, items: [] };
+  S.pal = { active: 0, items: [], fq: null, found: null };
   drawPalette();
   $('#pal-input').focus();
 }
@@ -733,14 +860,26 @@ function paletteItems(q) {
     go('Go to Overview', '#/overview', I.home), go('Go to My issues', '#/my-issues', I.me), go('Go to Issues', '#/issues', I.issues),
     go('Go to Projects', '#/projects', I.projects), go('Go to Settings', '#/settings', I.settings),
   ].filter((x) => !ql || x.label.toLowerCase().includes(ql));
-  const issues = S.db.issues
-    .filter((i) => !ql || i.title.toLowerCase().includes(ql) || issueKey(i).toLowerCase().includes(ql))
-    .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, ql ? 12 : 5)
+  // Issues come from the server (searchPalette); until they arrive only commands show.
+  const issues = (S.pal.fq === q.trim() && S.pal.found ? S.pal.found : [])
     .map((i) => ({ label: i.title, key: issueKey(i), icon: statusIcon(i.status), group: ql ? 'Issues' : 'Recent issues', run: () => { location.hash = '#/issue/' + issueKey(i); } }));
   const projects = ql ? S.db.projects.filter((p) => p.name.toLowerCase().includes(ql)).map((p) => ({ label: p.name, icon: dot(p.color), group: 'Projects', run: () => { location.hash = '#/projects/' + p.id; } })) : [];
   return [...cmds, ...issues, ...projects];
 }
+/** Asks the server for issues matching the palette text (the 5 most recently updated when it's empty). */
+function searchPalette(q) {
+  const qt = q.trim();
+  if (S.pal.fq === qt) return;
+  S.pal.fq = qt; S.pal.found = null;
+  debounce('pal', qt ? 150 : 0, async () => {
+    try {
+      const r = await api.issues({ q: qt, sort: 'updated', limit: qt ? 12 : 5 });
+      if (S.pal?.fq === qt && $('#pal-input')) { S.pal.found = r.items; drawPalette(); }
+    } catch (e) { /* the commands still work */ }
+  });
+}
 function drawPalette() {
+  searchPalette($('#pal-input').value);
   const items = paletteItems($('#pal-input').value);
   S.pal.items = items;
   S.pal.active = Math.min(S.pal.active, Math.max(items.length - 1, 0));
@@ -755,34 +894,37 @@ function runPalette(ix) { const it = S.pal?.items[ix]; if (!it) return; closeMod
 
 // ---------- overview ----------
 function overviewPage() {
-  const all = S.db.issues, open = all.filter(isOpen);
-  const doneWeek = all.filter((i) => i.status === 'done' && i.updatedAt >= Date.now() - 7 * DAY).length;
-  const overdue = open.filter((i) => isOverdue(i.dueDate)).length;
-  const mine = open.filter((i) => i.assigneeId === me()).sort(cmpIssues).slice(0, 6);
-  const recent = [...S.db.comments].sort((a, b) => b.createdAt - a.createdAt).slice(0, 8);
+  const o = viewData('overview', 'overview', async () => {
+    const r = await api.call('GET', '/api/overview');
+    remember(r.mine);
+    return r;
+  });
   const h = new Date().getHours();
   const greet = h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
   const first = (member(me())?.name || '').split(' ')[0];
   const stat = (icon, label, value, sub, href, warn) =>
     `<a class="stat" href="${href}"><div class="stat-label"><span class="stat-icon">${icon}</span>${label}</div>
       <div class="stat-value ${warn && value ? 'warn' : ''}">${value}</div><div class="stat-sub">${sub}</div></a>`;
-  const byStatus = STATUSES.map((s) => ({ name: s.name, icon: statusIcon(s.id), n: all.filter((i) => i.status === s.id).length }));
-  const byPrio = PRIORITIES.map((p) => ({ name: p.name, icon: prioIcon(p.id), n: open.filter((i) => i.priority === p.id).length }));
-  const inProg = all.filter((i) => i.status === 'in_progress').length;
-  const recentItem = (c) => {
-    const i = byId('issues', c.issueId); if (!i) return '';
-    const link = `<a href="#/issue/${issueKey(i)}"><b>${issueKey(i)}</b> ${esc(i.title)}</a>`;
-    const what = c.kind === 'activity' ? `${activityText(c)} on ${link}` : `commented on ${link}`;
-    return `<div class="feed-item">${avatar(c.authorId, 'xs')}<span><b>${esc(member(c.authorId)?.name || 'Someone')}</b> ${what}</span><span class="when">${relTime(c.createdAt)}</span></div>`;
-  };
-  return `
+  const head = `
   <header class="page-head"><div class="page-head-row">${navToggle()}
     <div><h1 class="page-title hero">${greet}${first ? ', ' + esc(first) : ''}</h1><p class="page-sub">Here's what's happening in ${esc(S.db.meta.workspace)}.</p></div>
     <span class="spacer"></span><button class="btn primary" data-act="new-issue">${I.plus}<span class="btn-t">New issue</span></button>
-  </div></header>
+  </div></header>`;
+  if (!o) return head + (V.error ? loadErrorHtml('the overview') : loadingHtml());
+  const { doneWeek, overdue, inProgress: inProg } = o;
+  const mine = o.mine.map((i) => byId('issues', i.id) || i), recent = o.recent;
+  const byStatus = STATUSES.map((s) => ({ name: s.name, icon: statusIcon(s.id), n: o.byStatus[s.id] || 0 }));
+  const byPrio = PRIORITIES.map((p) => ({ name: p.name, icon: prioIcon(p.id), n: o.byPriority[p.id] || 0 }));
+  const recentItem = (c) => {
+    const key = `${S.db.meta.teamKey}-${c.issue.number}`;
+    const link = `<a href="#/issue/${key}"><b>${key}</b> ${esc(c.issue.title)}</a>`;
+    const what = c.kind === 'activity' ? `${activityText(c)} on ${link}` : `commented on ${link}`;
+    return `<div class="feed-item">${avatar(c.authorId, 'xs')}<span><b>${esc(member(c.authorId)?.name || 'Someone')}</b> ${what}</span><span class="when">${relTime(c.createdAt)}</span></div>`;
+  };
+  return head + `
   <div class="overview">
     <div class="stats">
-      ${stat(I.issues, 'Open issues', open.length, `of ${all.length} total`, '#/issues')}
+      ${stat(I.issues, 'Open issues', o.open, `of ${o.total} total`, '#/issues')}
       ${stat(statusIcon('in_progress'), 'In progress', inProg, 'being worked on now', '#/issues')}
       ${stat(statusIcon('done'), 'Completed', doneWeek, 'in the last 7 days', '#/issues')}
       ${stat(I.cal, 'Overdue', overdue, overdue ? 'past their due date' : 'nothing overdue', '#/issues', true)}
@@ -794,8 +936,8 @@ function overviewPage() {
         <div class="mini-proj">${S.db.projects.filter((p) => p.status !== 'completed').map((p) => { const st = projStats(p.id); return `<a href="#/projects/${p.id}"><span class="pname">${dot(p.color)}${esc(p.name)}</span><span class="progress"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.pct}%</span></a>`; }).join('') || `<div class="empty-sm">No active projects.</div>`}</div></section>
       <section class="card span2"><div class="card-head"><h2>Breakdown</h2></div>
         <div class="breakdown">
-          <div><h3 class="bl-title">All issues by status</h3>${barList(byStatus, all.length)}</div>
-          <div><h3 class="bl-title">Open issues by priority</h3>${barList(byPrio, open.length)}</div>
+          <div><h3 class="bl-title">All issues by status</h3>${barList(byStatus, o.total)}</div>
+          <div><h3 class="bl-title">Open issues by priority</h3>${barList(byPrio, o.open)}</div>
         </div></section>
       <section class="card span2"><div class="card-head"><h2>Recent activity</h2></div>
         <div class="feed">${recent.map(recentItem).join('') || `<div class="empty-sm">No activity yet.</div>`}</div></section>
@@ -856,8 +998,8 @@ function projectPage(id) {
 // ---------- settings ----------
 function settingsPage() {
   const m = S.db.meta;
-  const openCount = (id) => S.db.issues.filter((i) => i.assigneeId === id && isOpen(i)).length;
-  const useCount = (id) => S.db.issues.filter((i) => (i.labelIds || []).includes(id)).length;
+  const openCount = (id) => S.db.stats.memberOpen[id] || 0;
+  const useCount = (id) => S.db.stats.labelUse[id] || 0;
   const admin = isAdmin();
   const roleName = (r) => (r === 'admin' ? 'Admin' : 'Member');
   const signInState = (x) => (!x.active ? '<span class="tag bad">Deactivated</span>'
@@ -909,7 +1051,7 @@ function settingsPage() {
         ? `Stored in <b>${esc(S.health.engine)}</b> on <code>${esc(S.health.server)}</code>, database <code>${esc(S.health.database)}</code> (version ${esc(S.health.version)}).`
         : 'The database is not reachable right now.'}
         Download a JSON copy any time as an extra backup.</p>
-      <a class="btn" href="/api/state" download="tracklane-backup.json">Download backup</a></section>
+      <a class="btn" href="/api/export" download="tracklane-backup.json">Download backup</a></section>
   </div>`;
 }
 
@@ -984,6 +1126,8 @@ const actions = {
     mutate(() => api.update('members', m.id, { active: !m.active }), m.active ? `${m.name} deactivated` : `${m.name} reactivated`);
   },
   'toggle-pw': (t) => togglePassword(t),
+  'load-more': (t) => loadMore(t.dataset.status || ''),
+  retry: () => { V.sig = null; render(); },
   'sign-out': async () => {
     try { await api.call('POST', '/api/auth/logout'); } catch (e) {}
     location.hash = ''; location.reload();
@@ -1043,7 +1187,7 @@ document.addEventListener('keydown', (e) => {
 
 document.addEventListener('input', (e) => {
   const t = e.target;
-  if (t.id === 'issue-search') { S.filters.q = t.value; refreshIssues(false); }
+  if (t.id === 'issue-search') { S.filters.q = t.value; debounce('search', 250, () => refreshIssues(false)); }
   else if (t.id === 'f-title') autosize(t);
   else if (t.id === 'f-desc') { autosize(t); debounce('desc', 700, () => saveQuiet(t.dataset.id, { description: t.value })); }
   else if (t.id === 'pal-input') { S.pal.active = 0; drawPalette(); }
@@ -1123,6 +1267,8 @@ const AUTH_COPY = {
 };
 function authScreen(mode, notice = '') {
   S.db = null; closeModal(); closeMenu();
+  Object.assign(V, { sig: null, kind: null, data: null, error: null, loader: null }); V.seq++;   // nothing from the last session
+  issueCache.clear();
   const c = AUTH_COPY[mode];
   const field = (name, label, type = 'text', extra = '') => type === 'password'
     ? `<label>${label}${pwInput(`name="${name}" ${extra} required`)}</label>`
