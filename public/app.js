@@ -52,6 +52,8 @@ const issueCache = new Map();
 const remember = (list) => { for (const i of list || []) issueCache.set(i.id, i); return list; };
 const byId = (col, id) => (!id ? undefined : col === 'issues' ? issueCache.get(id) : S.db[col].find((x) => x.id === id));
 const member = (id) => byId('members', id);
+/** People who can be assigned work: everyone except sign-ups still waiting for approval (TRK-34). */
+const people = () => S.db.members.filter((m) => !m.pending);
 const issueKey = (i) => `${S.db.meta.teamKey}-${i.number}`;
 
 function relTime(ms) {
@@ -403,7 +405,7 @@ function sidebar(r) {
       <button class="nav" data-act="new-project" title="New project">${I.plus}<span class="nav-text">New project</span></button>
     </nav>
     <div class="side-foot">
-      ${nav('#/settings', I.settings, 'Settings', r.name === 'settings')}
+      ${nav('#/settings', I.settings, 'Settings', r.name === 'settings', isAdmin() ? S.db.members.filter((m) => m.pending).length || '' : '')}
       ${dbBadge}
       <div class="me-row">${avatar(me(), 'sm')}<span class="me-name">${esc(member(me())?.name || '')}</span>
         <button class="ib" data-act="cycle-theme" title="Theme: ${S.theme}">${themeIcon()}</button>
@@ -438,7 +440,7 @@ function issueRow(i, compact = false) {
 const FILTERS = [
   { key: 'status', label: 'Status', items: () => STATUSES.map((s) => ({ value: s.id, label: s.name, icon: statusIcon(s.id) })) },
   { key: 'priority', label: 'Priority', items: () => PRIORITIES.map((p) => ({ value: p.id, label: p.name, icon: prioIcon(p.id) })) },
-  { key: 'assignee', label: 'Assignee', items: () => [{ value: 'none', label: 'Unassigned', icon: avatar(null, 'xs') }, ...S.db.members.map((m) => ({ value: m.id, label: m.name, icon: avatar(m.id, 'xs') }))] },
+  { key: 'assignee', label: 'Assignee', items: () => [{ value: 'none', label: 'Unassigned', icon: avatar(null, 'xs') }, ...people().map((m) => ({ value: m.id, label: m.name, icon: avatar(m.id, 'xs') }))] },
   { key: 'label', label: 'Label', items: () => S.db.labels.map((l) => ({ value: l.id, label: l.name, icon: dot(l.color) })) },
   { key: 'project', label: 'Project', items: () => [{ value: 'none', label: 'No project', icon: I.projects }, ...S.db.projects.map((p) => ({ value: p.id, label: p.name, icon: dot(p.color) }))] },
 ];
@@ -529,7 +531,7 @@ const GROUPINGS = {
   priority: { label: 'Priority', groups: () => PRIORITIES.map((p) => ({ key: 'p' + p.id, name: p.name, icon: prioIcon(p.id), match: (i) => i.priority === p.id, defaults: { priority: p.id } })) },
   assignee: {
     label: 'Assignee', groups: () => [
-      ...S.db.members.map((m) => ({ key: m.id, name: m.name, icon: avatar(m.id, 'xs'), match: (i) => i.assigneeId === m.id, defaults: { assigneeId: m.id } })),
+      ...people().map((m) => ({ key: m.id, name: m.name, icon: avatar(m.id, 'xs'), match: (i) => i.assigneeId === m.id, defaults: { assigneeId: m.id } })),
       { key: 'none', name: 'Unassigned', icon: avatar(null, 'xs'), match: (i) => !member(i.assigneeId), defaults: { assigneeId: null } },
     ],
   },
@@ -715,7 +717,7 @@ function openPropMenu(anchor, kind, id) {
   const cfg = {
     status: () => ({ items: STATUSES.map((s) => ({ value: s.id, label: s.name, icon: statusIcon(s.id) })), selected: [cur.status], onPick: (v) => t.set({ status: v }) }),
     priority: () => ({ items: PRIORITIES.map((p) => ({ value: p.id, label: p.name, icon: prioIcon(p.id) })), selected: [cur.priority], onPick: (v) => t.set({ priority: v }) }),
-    assignee: () => ({ items: [{ value: null, label: 'Unassigned', icon: avatar(null, 'xs') }, ...S.db.members.map((m) => ({ value: m.id, label: m.name + (m.id === me() ? ' (you)' : ''), icon: avatar(m.id, 'xs') }))], selected: [cur.assigneeId ?? null], onPick: (v) => t.set({ assigneeId: v }) }),
+    assignee: () => ({ items: [{ value: null, label: 'Unassigned', icon: avatar(null, 'xs') }, ...people().map((m) => ({ value: m.id, label: m.name + (m.id === me() ? ' (you)' : ''), icon: avatar(m.id, 'xs') }))], selected: [cur.assigneeId ?? null], onPick: (v) => t.set({ assigneeId: v }) }),
     project: () => ({ items: [{ value: null, label: 'No project', icon: I.projects }, ...S.db.projects.map((p) => ({ value: p.id, label: p.name, icon: dot(p.color) }))], selected: [cur.projectId ?? null], onPick: (v) => t.set({ projectId: v }) }),
     labels: () => ({ multi: true, items: S.db.labels.map((l) => ({ value: l.id, label: l.name, icon: dot(l.color) })), selected: [...(cur.labelIds || [])], onPick: (v) => t.set({ labelIds: v }) }),
   }[kind];
@@ -818,7 +820,7 @@ function openProjectModal(p = null) {
       <label>Description<textarea id="p-desc" rows="3" placeholder="What is this project about?">${esc(v.description || '')}</textarea></label>
       <div class="form-row">
         <label>Status<select id="p-status">${PSTATUS.map((s) => `<option value="${s.id}" ${s.id === v.status ? 'selected' : ''}>${s.name}</option>`).join('')}</select></label>
-        <label>Lead<select id="p-lead"><option value="">No lead</option>${S.db.members.map((m) => `<option value="${m.id}" ${m.id === v.leadId ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
+        <label>Lead<select id="p-lead"><option value="">No lead</option>${people().map((m) => `<option value="${m.id}" ${m.id === v.leadId ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
         <label>Target date<input type="date" id="p-target" value="${esc(v.targetDate || '')}"></label>
       </div>
       <label>Color<div class="swatches">${colors.map((c) => `<label class="sw"><input type="radio" name="p-color" value="${esc(c)}" ${c === v.color ? 'checked' : ''}><span style="background:${esc(c)}"></span></label>`).join('')}</div></label>
@@ -1001,6 +1003,7 @@ function settingsPage() {
   const openCount = (id) => S.db.stats.memberOpen[id] || 0;
   const useCount = (id) => S.db.stats.labelUse[id] || 0;
   const admin = isAdmin();
+  const pending = S.db.members.filter((x) => x.pending);
   const roleName = (r) => (r === 'admin' ? 'Admin' : 'Member');
   const signInState = (x) => (!x.active ? '<span class="tag bad">Deactivated</span>'
     : !x.username ? '<span class="tag">No sign-in</span>'
@@ -1036,10 +1039,17 @@ function settingsPage() {
       <div class="form-row">
         <label>Workspace name<input data-meta="workspace" value="${esc(m.workspace)}" ${admin ? '' : 'disabled'}></label>
         <label>Issue ID prefix<input data-meta="teamKey" value="${esc(m.teamKey)}" maxlength="5" ${admin ? '' : 'disabled'}></label>
-      </div></section>
+      </div>
+      <label class="check-row"><input type="checkbox" data-meta-bool="allowSignup" ${m.allowSignup !== 'false' ? 'checked' : ''} ${admin ? '' : 'disabled'}>
+        <span>Let people request an account from the sign-in screen<span class="muted"> — an admin approves each one</span></span></label></section>
+    ${admin && pending.length ? `<section class="card attention"><h2>Waiting for approval <span class="tag warn">${pending.length}</span></h2>
+      <p>These people asked for an account. Approve someone you know to let them sign in as a Member. Turning a request down removes it.</p>
+      <div>${pending.map((x) => `<div class="list-row">${avatar(x.id, 'sm')}<span style="flex:1"><b>${esc(x.name)}</b> <code>${esc(x.username)}</code> <span class="muted">asked ${relTime(x.createdAt)}</span></span>
+        <button class="btn primary sm" data-act="approve-member" data-id="${x.id}">Approve</button>
+        <button class="btn ghost sm danger" data-act="reject-member" data-id="${x.id}">Turn down</button></div>`).join('')}</div></section>` : ''}
     <section class="card"><h2>Members</h2>
       <p>${admin ? 'Give someone a username and use <b>Set password</b> to create a temporary password. They choose their own the first time they sign in. Members without a username can still be assigned issues.' : 'People in this workspace. Only admins can add or change members.'}</p>
-      <div>${S.db.members.map(memberRow).join('')}</div>
+      <div>${people().map(memberRow).join('')}</div>
       ${admin ? `<div class="add-row"><input type="text" id="new-member" placeholder="Full name"><input type="text" id="new-member-username" placeholder="username (optional)" autocomplete="off"><button class="btn" data-act="add-member">${I.plus} Add member</button></div>` : ''}</section>
     <section class="card"><h2>Labels</h2><p>Use labels to categorise issues.${admin ? '' : ' Only admins can add or delete labels.'}</p>
       <div>${S.db.labels.map((l) => `<div class="list-row">${dot(l.color)}<span style="flex:1">${esc(l.name)}</span><span class="muted">${useCount(l.id)} issues</span>${admin ? `<button class="ib sm" data-act="delete-label" data-id="${l.id}" title="Delete label">${I.trash}</button>` : ''}</div>`).join('')}</div>
@@ -1126,6 +1136,16 @@ const actions = {
     mutate(() => api.update('members', m.id, { active: !m.active }), m.active ? `${m.name} deactivated` : `${m.name} reactivated`);
   },
   'toggle-pw': (t) => togglePassword(t),
+  'show-signup': () => authScreen('signup'),
+  'show-login': () => authScreen('login'),
+  'approve-member': (t) => {
+    const m = member(t.dataset.id); if (!m) return;
+    mutate(() => api.update('members', m.id, { pending: false }), `${m.name} can now sign in`);
+  },
+  'reject-member': (t) => {
+    const m = member(t.dataset.id);
+    if (m && confirm(`Turn down ${m.name}'s request? Their account request is removed.`)) mutate(() => api.remove('members', m.id), 'Request turned down');
+  },
   'load-more': (t) => loadMore(t.dataset.status || ''),
   retry: () => { V.sig = null; render(); },
   'sign-out': async () => {
@@ -1213,6 +1233,7 @@ document.addEventListener('change', (e) => {
   else if (t.dataset.member) { const v = t.value.trim(); if (v) mutate(() => api.update('members', t.dataset.member, { name: v }), 'Saved'); }
   else if (t.dataset.memberUsername) { mutate(() => api.update('members', t.dataset.memberUsername, { username: t.value.trim().toLowerCase() || null }), 'Username saved').then((ok) => { if (!ok) render(); }); }
   else if (t.dataset.memberRole) { mutate(() => api.update('members', t.dataset.memberRole, { role: t.value }), 'Role saved').then((ok) => { if (!ok) render(); }); }
+  else if (t.dataset.metaBool) mutate(() => api.meta({ [t.dataset.metaBool]: t.checked }), t.checked ? 'Sign-up switched on' : 'Sign-up switched off');
   else if (t.dataset.meta) {
     let v = t.value.trim();
     if (t.dataset.meta === 'teamKey') v = v.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -1264,6 +1285,8 @@ const AUTH_COPY = {
             intro: 'Create the first account. It becomes the Admin, who can add everyone else.' },
   change: { title: 'Choose a new password', button: 'Save new password',
             intro: 'You signed in with a temporary password. Choose your own to continue.' },
+  signup: { title: 'Create an account', button: 'Request account',
+            intro: 'An admin approves new accounts. You can sign in once yours is approved.' },
 };
 function authScreen(mode, notice = '') {
   S.db = null; closeModal(); closeMenu();
@@ -1280,6 +1303,10 @@ function authScreen(mode, notice = '') {
            field('username', 'Username', 'text', 'autocomplete="username" autocapitalize="off" spellcheck="false" pattern="[a-zA-Z0-9._\\-]{2,40}" title="2-40 letters, digits, dot, dash or underscore"') +
            field('password', 'Password (at least 8 characters)', 'password', 'autocomplete="new-password" minlength="8"') +
            field('confirm', 'Repeat password', 'password', 'autocomplete="new-password" minlength="8"'),
+    signup: field('name', 'Your name', 'text', 'autocomplete="name" maxlength="200" autofocus') +
+            field('username', 'Username', 'text', 'autocomplete="username" autocapitalize="off" spellcheck="false" pattern="[a-zA-Z0-9._\\-]{2,40}" title="2-40 letters, digits, dot, dash or underscore"') +
+            field('password', 'Password (at least 8 characters)', 'password', 'autocomplete="new-password" minlength="8"') +
+            field('confirm', 'Repeat password', 'password', 'autocomplete="new-password" minlength="8"'),
     change: field('currentPassword', 'Temporary password', 'password', 'autocomplete="current-password" autofocus') +
             field('newPassword', 'New password (at least 8 characters)', 'password', 'autocomplete="new-password" minlength="8"') +
             field('confirm', 'Repeat new password', 'password', 'autocomplete="new-password" minlength="8"'),
@@ -1294,6 +1321,8 @@ function authScreen(mode, notice = '') {
       <p class="auth-error" id="auth-error" role="alert" hidden></p>
       <button class="btn primary" type="submit">${c.button}</button>
       ${mode === 'change' ? '<button class="btn ghost" type="button" data-act="sign-out">Sign out</button>' : ''}
+      ${mode === 'login' && S.signupOpen ? '<p class="auth-alt">New here? <a href="#" data-act="show-signup">Create an account</a></p>' : ''}
+      ${mode === 'signup' ? '<p class="auth-alt">Already have an account? <a href="#" data-act="show-login">Sign in</a></p>' : ''}
     </form></div>`;
   document.title = c.title + ' · Tracklane';
   ($('#auth-form [autofocus]') || $('#auth-form input'))?.focus();
@@ -1305,8 +1334,12 @@ async function submitAuth(form) {
   if ('confirm' in d && d.confirm !== (d.password ?? d.newPassword)) return fail("The two passwords don't match.");
   btn.disabled = true; err.hidden = true;
   try {
-    const path = { login: 'login', setup: 'setup', change: 'password' }[mode];
+    const path = { login: 'login', setup: 'setup', change: 'password', signup: 'signup' }[mode];
     const r = await api.call('POST', '/api/auth/' + path, d);
+    if (mode === 'signup') {
+      authScreen('login', `Thanks, ${d.name.trim().split(/\s+/)[0]}! An admin needs to approve your account. You can sign in as "${d.username.trim().toLowerCase()}" once they have.`);
+      return;
+    }
     S.user = r.user;
     await start();
   } catch (e) { fail(e.message); }
@@ -1359,6 +1392,7 @@ async function start() {
     setTimeout(start, 5000);
     return;
   }
+  S.signupOpen = !!who.signupOpen;
   if (!who.signedIn) return authScreen(who.setupNeeded ? 'setup' : 'login');
   S.user = who.user;
   if (S.user.mustChangePassword) return authScreen('change');
