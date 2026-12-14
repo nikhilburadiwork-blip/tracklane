@@ -1,5 +1,5 @@
 @echo off
-rem Double-click this file to start Tracklane on http://localhost:3000
+rem Double-click this file to start Ticker on http://localhost:3000
 rem Requires PowerShell 7 and a running SQL Server instance (see README.md)
 cd /d "%~dp0"
 where pwsh >nul 2>nul

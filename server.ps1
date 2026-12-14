@@ -1,5 +1,5 @@
 <#
-  Tracklane local server
+  Ticker local server (the database keeps its original name, Tracklane)
   ----------------------
   Serves the app from ./public and a JSON REST API backed by Microsoft SQL Server.
 
@@ -25,7 +25,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-# What exists before Tracklane defines anything: everything defined after this is copied
+# What exists before Ticker defines anything: everything defined after this is copied
 # into each worker thread (TRK-23), so the workers see the same functions and settings.
 $BuiltinVars = @(Get-Variable -Scope Script | ForEach-Object Name) + 'BuiltinVars', 'BuiltinFns'
 $BuiltinFns  = @(Get-ChildItem function: | ForEach-Object Name)
@@ -66,7 +66,7 @@ $KeepBeforeUpdates = 10
 # ---------- database access ----------
 $ConnStr = $env:TRACKLANE_CONNECTION_STRING
 if (-not $ConnStr) {
-  $ConnStr = "Server=$SqlServer;Database=$Database;Integrated Security=True;TrustServerCertificate=True;Application Name=Tracklane;Connect Timeout=10"
+  $ConnStr = "Server=$SqlServer;Database=$Database;Integrated Security=True;TrustServerCertificate=True;Application Name=Ticker;Connect Timeout=10"
 }
 $script:conn = $null
 $script:tx = $null
@@ -223,7 +223,7 @@ IF OBJECT_ID(N'dbo.SchemaVersions') IS NULL CREATE TABLE dbo.SchemaVersions (
 
   # Only one server may update a database at a time
   $got = [int](Invoke-Sql "DECLARE @r int; EXEC @r = sp_getapplock @Resource = 'Tracklane migrations', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 60000; SELECT @r" -Scalar -Timeout 90)
-  if ($got -lt 0) { throw 'Another Tracklane server is updating this database. Try again in a minute.' }
+  if ($got -lt 0) { throw 'Another Ticker server is updating this database. Try again in a minute.' }
   try {
     $files   = Get-Migrations
     $applied = @{}
@@ -231,7 +231,7 @@ IF OBJECT_ID(N'dbo.SchemaVersions') IS NULL CREATE TABLE dbo.SchemaVersions (
 
     foreach ($v in $applied.Keys) {
       $f = $files | Where-Object Version -eq $v
-      if (-not $f) { throw "The database has update $v ($($applied[$v].Name)) but this copy of Tracklane doesn't have that file. Use the newer version of the app." }
+      if (-not $f) { throw "The database has update $v ($($applied[$v].Name)) but this copy of Ticker doesn't have that file. Use the newer version of the app." }
       if ($f.Checksum -ne $applied[$v].Checksum) {
         throw "$($f.Name) was changed after it ran on this database. Put the change in a new migration file instead, and restore the original file."
       }
@@ -602,7 +602,7 @@ function New-Session($ctx, [string]$MemberId) {
     H = (Get-Sha256 $token); M = $MemberId; C = $now; E = $now + $SessionDays * 86400000L
   } -NonQuery
   # HttpOnly: page scripts can't read it. SameSite=Strict: other websites can't send it.
-  # Add "; Secure" once Tracklane is served over HTTPS (TRK-25).
+  # Add "; Secure" once Ticker is served over HTTPS (TRK-25).
   $ctx.Response.AddHeader('Set-Cookie', "tl_session=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$($SessionDays * 86400)")
 }
 
@@ -1015,10 +1015,10 @@ function Invoke-Api($ctx, [string[]]$parts) {
   $req = $ctx.Request
   $method = $req.HttpMethod
 
-  # Changes must come from Tracklane's own page, not from another website
+  # Changes must come from Ticker's own page, not from another website
   $origin = $req.Headers['Origin']
   if ($method -ne 'GET' -and $origin -and $origin -ne "$($req.Url.Scheme)://$($req.Headers['Host'])") {
-    return Send-Json $ctx 403 @{ error = 'Request blocked: it did not come from Tracklane.' }
+    return Send-Json $ctx 403 @{ error = 'Request blocked: it did not come from Ticker.' }
   }
 
   $user = Get-SessionUser $req
@@ -1108,7 +1108,7 @@ catch {
   Write-Host ''
   Write-Host "  Could not connect to SQL Server: $($_.Exception.Message)" -ForegroundColor Red
   Write-Host '  Check that the SQL Server service is running (services.msc -> SQL Server (MSSQLSERVER)),'
-  Write-Host '  or point Tracklane at another instance:  pwsh -File server.ps1 -SqlServer ".\SQLEXPRESS"'
+  Write-Host '  or point Ticker at another instance:  pwsh -File server.ps1 -SqlServer ".\SQLEXPRESS"'
   exit 1
 }
 
@@ -1118,7 +1118,7 @@ try {
 catch {
   Write-Host ''
   Write-Host "  Could not update the database: $($_.Exception.Message)" -ForegroundColor Red
-  Write-Host '  Tracklane did not start, so nothing runs against a half-updated database.'
+  Write-Host '  Ticker did not start, so nothing runs against a half-updated database.'
   Write-Host "  Backups taken before updates are in: $BeforeUpdates"
   exit 1
 }
@@ -1165,7 +1165,7 @@ function Invoke-Request($ctx) {
 }
 
 # ---------- worker threads (TRK-23) ----------
-# Each worker is a PowerShell runspace with copies of Tracklane's functions and settings and
+# Each worker is a PowerShell runspace with copies of Ticker's functions and settings and
 # its own database connection, so a slow request no longer holds up everyone else.
 $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
 foreach ($f in Get-ChildItem function: | Where-Object { $_.Name -notin $BuiltinFns }) {
@@ -1202,7 +1202,7 @@ catch {
 
 $url = "http://localhost:$Port/"
 Write-Host ''
-Write-Host "  Tracklane is running at $url" -ForegroundColor Green
+Write-Host "  Ticker is running at $url" -ForegroundColor Green
 Write-Host "  Database: SQL Server $($script:conn.DataSource) / $($script:conn.Database) (schema version $(Get-SchemaVersion))"
 Write-Host "  Handles up to $Threads requests at a time. Press Ctrl+C to stop."
 Write-Host ''

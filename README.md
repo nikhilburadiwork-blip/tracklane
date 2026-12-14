@@ -1,9 +1,16 @@
-# Tracklane
+# Ticker
+
+*Small, steady progress: tasks ticking off.*
 
 A local issue tracker. It follows Linear's workflow (issues, statuses, priorities,
 projects, a board view, a command palette, keyboard shortcuts) and uses a layout in
 the style of the Claude Console: warm neutral colors, a left sidebar and serif page titles.
 It runs entirely on your PC and stores its data in **Microsoft SQL Server**.
+
+> Ticker was first called **Tracklane**. The old name stays on purpose in a few technical
+> places so existing data and backups keep working: the `Tracklane` database, the
+> `TRACKLANE_*` environment variables, the `Tracklane Backups` folder and the
+> `Tracklane nightly backup` scheduled task.
 
 ## Start it
 
@@ -158,7 +165,7 @@ full-text indexes) can't go in a migration; run those by hand.
 
 ## Sign-in and permissions
 
-- **First start:** the app shows a one-time **Set up Tracklane** screen. The account created there is the first **Admin**.
+- **First start:** the app shows a one-time **Set up Ticker** screen. The account created there is the first **Admin**.
 - **Adding people (Admin):** Settings → Members → add the person with a username, then **Set password** to
   give them a temporary password. They must choose their own password the first time they sign in.
   Members without a username can still be assigned issues; they just can't sign in.

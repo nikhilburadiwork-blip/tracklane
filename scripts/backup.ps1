@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Back up the Tracklane database to a .bak file, verify it, and keep the newest copies.
+  Back up Ticker's database (named Tracklane) to a .bak file, verify it, and keep the newest copies.
 
 .EXAMPLE
   pwsh -File scripts\backup.ps1
@@ -44,7 +44,7 @@ try {
 
   $file = Join-Path $Folder ('{0}_{1:yyyyMMdd_HHmmss}.bak' -f $Database, (Get-Date))
   $connStr = $env:TRACKLANE_CONNECTION_STRING ??
-    "Server=$SqlServer;Database=master;Integrated Security=True;TrustServerCertificate=True;Application Name=Tracklane Backup;Connect Timeout=15"
+    "Server=$SqlServer;Database=master;Integrated Security=True;TrustServerCertificate=True;Application Name=Ticker Backup;Connect Timeout=15"
 
   $conn = [System.Data.SqlClient.SqlConnection]::new($connStr)
   $conn.Open()
