@@ -20,10 +20,15 @@ param(
   [int]$Port = 3000,
   [switch]$NoBrowser,
   [string]$SqlServer = ($env:TRACKLANE_SQL_SERVER ?? 'localhost'),
-  [string]$Database  = ($env:TRACKLANE_DATABASE ?? 'Tracklane')
+  [string]$Database  = ($env:TRACKLANE_DATABASE ?? 'Tracklane'),
+  [ValidateRange(1, 64)][int]$Threads = 8      # requests handled at the same time (TRK-23)
 )
 
 $ErrorActionPreference = 'Stop'
+# What exists before Tracklane defines anything: everything defined after this is copied
+# into each worker thread (TRK-23), so the workers see the same functions and settings.
+$BuiltinVars = @(Get-Variable -Scope Script | ForEach-Object Name) + 'BuiltinVars', 'BuiltinFns'
+$BuiltinFns  = @(Get-ChildItem function: | ForEach-Object Name)
 Add-Type -AssemblyName System.Data.SqlClient
 
 $Root     = $PSScriptRoot
@@ -37,7 +42,7 @@ $SessionDays  = 7
 $MaxFailures  = 5                                                  # wrong passwords before a username is locked...
 $LockMinutes  = 5                                                  # ...for this long
 $PwIterations = 210000                                             # PBKDF2-SHA256 work factor (OWASP 2023+)
-$script:failures = @{}                                             # username -> @{ Count; Until }
+$Failures     = [hashtable]::Synchronized(@{})                      # username -> @{ Count; Until }, shared by all worker threads
 
 # JSON field name -> SQL column, per resource. id / createdAt / updatedAt are common to all.
 $Schema = [ordered]@{
@@ -163,6 +168,12 @@ function Initialize-Database {
     $c.CommandText = "IF DB_ID(N'$dbName') IS NULL CREATE DATABASE [$dbName]"
     $c.CommandTimeout = 120   # creating a database can take longer than 30 s on a busy PC
     [void]$c.ExecuteNonQuery()
+    # Row versioning (TRK-23): reads see the last saved version instead of waiting for a save
+    # in progress, so lists stay quick while others are editing. Needs nobody else connected
+    # to the database, so if another program is, carry on without it and try again next start.
+    $c.CommandText = "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'$dbName' AND is_read_committed_snapshot_on = 0) ALTER DATABASE [$dbName] SET READ_COMMITTED_SNAPSHOT ON WITH NO_WAIT"
+    try { [void]$c.ExecuteNonQuery() }
+    catch { Write-Host "  Note: row versioning is off because another program is connected to $dbName. Readers may wait for saves until it's on (it's tried again at every start)." -ForegroundColor DarkGray }
   }
   finally { $m.Close() }
   Open-Db
@@ -594,15 +605,20 @@ function New-Session($ctx, [string]$MemberId) {
 function Clear-SessionCookie($ctx) { $ctx.Response.AddHeader('Set-Cookie', 'tl_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0') }
 
 # Wrong-password lockout, kept in memory (resets when the server restarts).
+# Several sign-ins can run at once, so changes to the counter are made under a lock.
 function Test-Locked([string]$Username) {
-  $f = $script:failures[$Username]
+  $f = $Failures[$Username]
   return ($f -and $f.Until -and $f.Until -gt [DateTime]::UtcNow)
 }
 function Add-Failure([string]$Username) {
-  $f = $script:failures[$Username] ?? @{ Count = 0; Until = $null }
-  $f.Count++
-  if ($f.Count -ge $MaxFailures) { $f.Until = [DateTime]::UtcNow.AddMinutes($LockMinutes); $f.Count = 0 }
-  $script:failures[$Username] = $f
+  [Threading.Monitor]::Enter($Failures.SyncRoot)
+  try {
+    $f = $Failures[$Username] ?? @{ Count = 0; Until = $null }
+    $f.Count++
+    if ($f.Count -ge $MaxFailures) { $f.Until = [DateTime]::UtcNow.AddMinutes($LockMinutes); $f.Count = 0 }
+    $Failures[$Username] = $f
+  }
+  finally { [Threading.Monitor]::Exit($Failures.SyncRoot) }
 }
 
 #   GET  /api/auth/me        who is signed in (+ whether first-time setup is needed)
@@ -626,12 +642,15 @@ function Invoke-Auth($ctx, [string]$action, $user) {
       if (-not $name) { return New-Result 400 @{ error = 'Name is required.' } }
       $err = (Test-UsernameRules $username) ?? (Test-PasswordRules ([string]$b['password']))
       if ($err) { return New-Result 400 @{ error = $err } }
-      $now = Get-Now; $id = New-Id 'm'
+      $now = Get-Now; $id = New-Id 'm'; $st = @{ taken = $false }
       Use-Tx {
+        # Check again under a lock: two people opening setup at the same moment must not both become admin
+        if ([int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.Members WITH (UPDLOCK, HOLDLOCK) WHERE PasswordHash IS NOT NULL' -Scalar) -gt 0) { $st.taken = $true; return }
         Add-Item 'members' @{ id = $id; name = $name; color = '#c96442'; username = $username; role = 'admin'; active = $true; createdAt = $now; updatedAt = $now }
         Set-MemberPassword $id ([string]$b['password']) $false
         Set-Meta 'currentUserId' $id
       } | Out-Null
+      if ($st.taken) { return New-Result 403 @{ error = 'Setup has already been done. Sign in instead.' } }
       New-Session $ctx $id
       return New-Result 200 @{ signedIn = $true; user = (Get-Account $id) }
     }
@@ -649,7 +668,7 @@ function Invoke-Auth($ctx, [string]$action, $user) {
       else { [void](Get-PasswordHash $pw ([byte[]]::new(16)) $PwIterations) }   # same delay whether or not the user exists
       if (-not $ok) { Add-Failure $username; return $bad }
       if (-not $r[0]['Active']) { return New-Result 403 @{ error = 'This account has been deactivated. Ask an admin.' } }
-      $script:failures.Remove($username)
+      $Failures.Remove($username)
       New-Session $ctx $r[0]['Id']
       return New-Result 200 @{ signedIn = $true; user = (Get-Account $r[0]['Id']) }
     }
@@ -844,7 +863,9 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
     # Conflict check (TRK-20): the client sends the updatedAt it last saw. If the
     # item has been saved since, refuse with 409 and return the current version so
     # the client can ask the user. Clients that don't send it keep last-write-wins.
-    # (The listener handles one request at a time, so check-then-update can't race.)
+    # Checked here for a quick answer, and again below with the row locked, because
+    # requests run at the same time (TRK-23) and another save could land in between.
+    $base = $null
     if ($b.Contains('baseUpdatedAt')) {
       $base = $b['baseUpdatedAt']; $b.Remove('baseUpdatedAt')
       if ($null -ne $base -and [int64]$base -ne [int64]$cur['updatedAt']) {
@@ -862,13 +883,21 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
       }
       if ($err) { return New-Result 400 @{ error = $err } }
     }
-    $now = Get-Now
+    $st = @{ conflict = $null; gone = $false }
     Use-Tx {
+      # Lock the row until this save commits, then read it again: the version we compare
+      # with and record history from is the one we're really replacing.
+      Invoke-Sql "SELECT 1 FROM dbo.$($Schema[$col].Table) WITH (UPDLOCK, HOLDLOCK) WHERE Id = @Id" @{ Id = $id } -NonQuery
+      $now2 = Get-Item $col $id
+      if (-not $now2) { $st.gone = $true; return }
+      if ($null -ne $base -and [int64]$base -ne [int64]$now2['updatedAt']) { $st.conflict = $now2; return }
+      # Always move updatedAt forward, even for two saves in the same millisecond
+      $now = [Math]::Max((Get-Now), [int64]$now2['updatedAt'] + 1)
       if ($col -eq 'issues') {
         $me = $User.id
         foreach ($k in $Tracked) {
-          if ($b.Contains($k) -and "$($cur[$k])" -ne "$($b[$k])") {
-            Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $id; field = $k; from = $cur[$k]; to = $b[$k]; authorId = $me; createdAt = $now; updatedAt = $now }
+          if ($b.Contains($k) -and "$($now2[$k])" -ne "$($b[$k])") {
+            Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $id; field = $k; from = $now2[$k]; to = $b[$k]; authorId = $me; createdAt = $now; updatedAt = $now }
           }
         }
       }
@@ -876,6 +905,8 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
       # Deactivated members are signed out everywhere at once
       if ($col -eq 'members' -and $b.Contains('active') -and -not $b['active']) { Invoke-Sql 'DELETE FROM dbo.Sessions WHERE MemberId = @Id' @{ Id = $id } -NonQuery }
     } | Out-Null
+    if ($st.gone) { return New-Result 404 @{ error = 'Not found' } }
+    if ($st.conflict) { return New-Result 409 @{ error = 'This was changed by someone else since you opened it.'; current = $st.conflict } }
     return New-Result 200 (Get-Item $col $id)
   }
 
@@ -1038,6 +1069,61 @@ if ([int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.Members' -Scalar) -eq 0) {
   }
 }
 
+# ---------- handling one request (runs on a worker thread) ----------
+function Invoke-Request($ctx) {
+  $path = $ctx.Request.Url.AbsolutePath
+  $parts = @()
+  try {
+    $parts = @($path.Trim('/').Split('/') | Where-Object { $_ })
+    if ($parts.Count -ge 1 -and $parts[0] -eq 'api') {
+      try { Confirm-Db }
+      catch { Send-Json $ctx 503 @{ error = "Database unavailable: $($_.Exception.Message)" }; return }
+      Invoke-Api $ctx $parts
+    }
+    else { Send-Static $ctx $path }
+  }
+  catch {
+    # PowerShell wraps .NET errors; dig out the SqlException if there is one
+    $ex = $_.Exception
+    while ($ex -and $ex -isnot [System.Data.SqlClient.SqlException]) { $ex = $ex.InnerException }
+    $msg = if ($ex) { $ex.Message } else { $_.Exception.Message }
+    Write-Host "  ! $($ctx.Request.HttpMethod) $path -> $msg" -ForegroundColor Yellow
+    # 547 = constraint violation, 2627/2601 = duplicate key -> client error;
+    # connection dropped mid-request -> 503 so the app shows its offline banner
+    $code = if ($ex -and $ex.Number -in 547, 2627, 2601) { 400 }
+            elseif ($parts.Count -ge 1 -and $parts[0] -eq 'api' -and (Test-DbLost)) { 503 }
+            else { 500 }
+    if ($code -eq 503) { $msg = "Database unavailable: $msg" }
+    try { Send-Json $ctx $code @{ error = $msg } } catch { }
+  }
+}
+
+# ---------- worker threads (TRK-23) ----------
+# Each worker is a PowerShell runspace with copies of Tracklane's functions and settings and
+# its own database connection, so a slow request no longer holds up everyone else.
+$iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+foreach ($f in Get-ChildItem function: | Where-Object { $_.Name -notin $BuiltinFns }) {
+  $iss.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($f.Name, $f.Definition))
+}
+foreach ($v in Get-Variable -Scope Script | Where-Object { $_.Name -notin $BuiltinVars -and $_.Name -notin 'conn', 'tx', 'iss', 'f', 'v' }) {
+  $iss.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new($v.Name, $v.Value, ''))
+}
+$iss.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new('ErrorActionPreference', 'Stop', ''))
+$pool = [runspacefactory]::CreateRunspacePool(1, $Threads, $iss, $Host)   # $Host: workers can write to this window
+$pool.Open()
+$running = [System.Collections.Generic.List[object]]::new()
+
+# Collects finished requests (and reports anything that escaped Invoke-Request).
+function Complete-Requests([switch]$All) {
+  for ($i = $running.Count - 1; $i -ge 0; $i--) {
+    $r = $running[$i]
+    if (-not $All -and -not $r.Handle.IsCompleted) { continue }
+    try { [void]$r.PS.EndInvoke($r.Handle) }
+    catch { Write-Host "  ! request failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+    finally { $r.PS.Dispose(); $running.RemoveAt($i) }
+  }
+}
+
 # ---------- main loop ----------
 $listener = [Net.HttpListener]::new()
 $listener.Prefixes.Add("http://localhost:$Port/")
@@ -1052,43 +1138,27 @@ $url = "http://localhost:$Port/"
 Write-Host ''
 Write-Host "  Tracklane is running at $url" -ForegroundColor Green
 Write-Host "  Database: SQL Server $($script:conn.DataSource) / $($script:conn.Database) (schema version $(Get-SchemaVersion))"
-Write-Host '  Press Ctrl+C to stop.'
+Write-Host "  Handles up to $Threads requests at a time. Press Ctrl+C to stop."
 Write-Host ''
 if (-not $NoBrowser) { Start-Process $url }
 
 try {
   while ($listener.IsListening) {
     $task = $listener.GetContextAsync()
-    while (-not $task.AsyncWaitHandle.WaitOne(250)) { }   # poll so Ctrl+C works
+    while (-not $task.AsyncWaitHandle.WaitOne(250)) { Complete-Requests }   # poll so Ctrl+C works
     $ctx = $task.GetAwaiter().GetResult()
-    $path = $ctx.Request.Url.AbsolutePath
-    try {
-      $parts = @($path.Trim('/').Split('/') | Where-Object { $_ })
-      if ($parts.Count -ge 1 -and $parts[0] -eq 'api') {
-        try { Confirm-Db }
-        catch { Send-Json $ctx 503 @{ error = "Database unavailable: $($_.Exception.Message)" }; continue }
-        Invoke-Api $ctx $parts
-      }
-      else { Send-Static $ctx $path }
-    }
-    catch {
-      # PowerShell wraps .NET errors; dig out the SqlException if there is one
-      $ex = $_.Exception
-      while ($ex -and $ex -isnot [System.Data.SqlClient.SqlException]) { $ex = $ex.InnerException }
-      $msg = if ($ex) { $ex.Message } else { $_.Exception.Message }
-      Write-Host "  ! $($ctx.Request.HttpMethod) $path -> $msg" -ForegroundColor Yellow
-      # 547 = constraint violation, 2627/2601 = duplicate key -> client error;
-      # connection dropped mid-request -> 503 so the app shows its offline banner
-      $code = if ($ex -and $ex.Number -in 547, 2627, 2601) { 400 }
-              elseif ($parts.Count -ge 1 -and $parts[0] -eq 'api' -and (Test-DbLost)) { 503 }
-              else { 500 }
-      if ($code -eq 503) { $msg = "Database unavailable: $msg" }
-      try { Send-Json $ctx $code @{ error = $msg } } catch { }
-    }
+    # Hand the request to a free worker; if all are busy it waits in the pool's queue
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = $pool
+    [void]$ps.AddScript('param($c) Invoke-Request $c').AddArgument($ctx)
+    $running.Add([pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() })
+    Complete-Requests
   }
 }
 finally {
   $listener.Stop()
+  Complete-Requests -All
   $listener.Close()
+  $pool.Close(); $pool.Dispose()
   if ($script:conn) { $script:conn.Dispose() }
 }

@@ -20,6 +20,7 @@ Your browser opens at **http://localhost:3000**. Press `Ctrl+C` in the server wi
 | Another port | `pwsh -File server.ps1 -Port 4000` |
 | Another SQL Server instance | `pwsh -File server.ps1 -SqlServer ".\SQLEXPRESS"` |
 | Another database name | `pwsh -File server.ps1 -Database TracklaneTest` |
+| More or fewer requests at a time (default 8) | `pwsh -File server.ps1 -Threads 16` |
 | SQL login instead of Windows login | set `TRACKLANE_CONNECTION_STRING` (see below) |
 
 ## What you need
@@ -62,6 +63,17 @@ The database enforces the rules itself:
 - **CHECK constraints** stop invalid statuses and priorities.
 - **Unique issue numbers.**
 - **Every write runs in a transaction,** so a failure never leaves half-saved data.
+
+Several requests run at the same time (8 by default, `-Threads` to change). Each worker thread
+has its own database connection, so one slow request doesn't hold up the others:
+- **Row versioning** (`READ_COMMITTED_SNAPSHOT`) is switched on at start-up, so reading a list
+  never waits for someone else's save. It needs no other program connected to the database at
+  that moment; if one is, the server says so and tries again at the next start.
+- **Saves lock the row they change** while they check for conflicts, so two people saving the
+  same issue at the same moment can't both win: one saves, the other gets the "changed by
+  someone else" dialog.
+- **Issue numbers** are taken atomically, and **first-time setup** can only succeed once, even
+  if two people try at the same moment.
 
 The app reads through a few small endpoints instead of downloading everything:
 
@@ -199,7 +211,7 @@ full-text indexes) can't go in a migration; run those by hand.
 | Limit | Effect | Fix |
 |---|---|---|
 | **SQL Server must be running** | If the service is stopped the app shows "Database offline" and can't save. | Set the SQL Server service to start automatically. The server reconnects on the next request once it's back. |
-| **One request at a time** | The PowerShell server handles requests one after another. That's fine for one person, but slow for a team. | Move the API to Node.js (Express or Fastify) or ASP.NET Core with a connection pool. The frontend doesn't need to change. |
+| **PowerShell server** | Fine for a team on one PC or a small office (8 requests at a time by default), but PowerShell is slower per request than a compiled web server. | For many users, move the API to ASP.NET Core or Node.js. The app in `public/` and the database don't need to change. |
 | **Search uses `LIKE`** | Searching titles and descriptions scans the issues table. Fine for tens of thousands of issues. | Add a SQL Server full-text index (by hand; it can't run inside a migration) and switch the search to `CONTAINS`. |
 | **Localhost only, plain HTTP** | Other devices can't open it, and the session cookie isn't marked `Secure`. | Run behind IIS or a reverse proxy with HTTPS, then add `Secure` to the session cookie. |
 | **Lockout counter is in memory** | Restarting the server resets the wrong-password counter. | Store failed attempts in the database if that matters. |
