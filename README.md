@@ -49,7 +49,7 @@ On first start the server:
 | Table | Holds |
 |---|---|
 | `Meta` | workspace name, issue prefix, next issue number |
-| `Members` | people, plus their sign-in: username, role (`admin`/`member`), active flag, PBKDF2 password hash and salt |
+| `Members` | people, plus their sign-in: username, role (`admin`/`member`), active flag, waiting-for-approval flag, PBKDF2 password hash and salt |
 | `Sessions` | signed-in browsers (SHA-256 of the session cookie, never the cookie itself; 7-day expiry) |
 | `Labels` | labels |
 | `Projects` | projects (`LeadId` → `Members`) |
@@ -162,6 +162,16 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Adding people (Admin):** Settings → Members → add the person with a username, then **Set password** to
   give them a temporary password. They must choose their own password the first time they sign in.
   Members without a username can still be assigned issues; they just can't sign in.
+- **Signing up:** the sign-in screen has a **Create an account** link. Anyone can ask for an account
+  with a name, username and password, but they can't sign in until an Admin approves it:
+  - Admins see the requests in Settings → **Waiting for approval** (the Settings link shows how many).
+    **Approve** lets the person sign in. **Turn down** deletes the request.
+  - New accounts are always Members. An Admin can change the role after approving.
+  - People who are still waiting don't appear in assignee lists or the member list.
+  - To stop requests, untick **Let people request an account** in Settings → Workspace. People
+    already waiting stay listed until you approve or turn them down.
+  - To limit abuse, there can be at most 25 requests waiting, and one address can send at most
+    10 requests an hour.
 - **Roles:**
 
   | | Admin | Member |
@@ -214,7 +224,7 @@ full-text indexes) can't go in a migration; run those by hand.
 | **PowerShell server** | Fine for a team on one PC or a small office (8 requests at a time by default), but PowerShell is slower per request than a compiled web server. | For many users, move the API to ASP.NET Core or Node.js. The app in `public/` and the database don't need to change. |
 | **Search uses `LIKE`** | Searching titles and descriptions scans the issues table. Fine for tens of thousands of issues. | Add a SQL Server full-text index (by hand; it can't run inside a migration) and switch the search to `CONTAINS`. |
 | **Localhost only, plain HTTP** | Other devices can't open it, and the session cookie isn't marked `Secure`. | Run behind IIS or a reverse proxy with HTTPS, then add `Secure` to the session cookie. |
-| **Lockout counter is in memory** | Restarting the server resets the wrong-password counter. | Store failed attempts in the database if that matters. |
+| **Lockout and sign-up counters are in memory** | Restarting the server resets the wrong-password counter and the hourly sign-up limit. | Store failed attempts in the database if that matters. |
 | **No automatic "undo" for a migration** | A migration that ran can't be reversed by the app. | Restore the backup taken just before it (in `Tracklane Backups\Before updates`), or write a new migration that reverses it. |
 | **Backups need scheduling** | Without the scheduled task, a disk failure loses data. | Run `scripts\register-backup-task.ps1`, and use `-CopyTo` to keep copies off this PC. |
 

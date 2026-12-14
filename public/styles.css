@@ -353,6 +353,13 @@ input[type=color] { width: 34px; height: 34px; padding: 2px; border: 1px solid v
 .auth-card input { height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 14px; outline: 0; }
 .auth-card input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .auth-card .btn { justify-content: center; height: 36px; }
+/* Sign-up (TRK-34) */
+.auth-alt { text-align: center; font-size: 13px; color: var(--muted); }
+.auth-alt a { color: var(--accent); font-weight: 500; }
+.card label.check-row { flex-direction: row; align-items: flex-start; gap: 10px; margin-top: 14px; font-size: 13px; font-weight: 400; color: var(--text); cursor: pointer; }
+.card .check-row input[type=checkbox] { flex: none; width: 16px; height: 16px; margin: 1px 0 0; padding: 0; box-shadow: none; accent-color: var(--accent); cursor: pointer; }
+.card.attention { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.card.attention .list-row .btn { flex: none; }
 .pw-wrap { position: relative; display: block; }
 .pw-wrap input { width: 100%; padding-right: 38px; }
 .pw-eye { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); display: grid; place-items: center; width: 30px; height: 28px; border-radius: 6px; color: var(--muted); background: none; border: 0; cursor: pointer; }

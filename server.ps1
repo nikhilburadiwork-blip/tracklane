@@ -37,7 +37,10 @@ $SeedPath = Join-Path $Root 'seed.json'
 $Legacy   = Join-Path $Root 'data\db.json'
 $Tracked  = @('status', 'priority', 'assigneeId', 'projectId')   # issue fields that create activity entries
 $MetaKeys = @('workspace', 'teamKey', 'currentUserId')
-$EditableMeta = @('workspace', 'teamKey')                          # what admins can change via PATCH /api/meta
+$EditableMeta = @('workspace', 'teamKey', 'allowSignup')           # what admins can change via PATCH /api/meta
+$MaxPendingSignups = 25                                            # sign-ups waiting for approval, in total...
+$SignupsPerHour    = 10                                            # ...and per address per hour (TRK-34)
+$Signups      = [hashtable]::Synchronized(@{})                      # address -> recent sign-up times, shared by all worker threads
 $SessionDays  = 7
 $MaxFailures  = 5                                                  # wrong passwords before a username is locked...
 $LockMinutes  = 5                                                  # ...for this long
@@ -47,7 +50,7 @@ $Failures     = [hashtable]::Synchronized(@{})                      # username -
 # JSON field name -> SQL column, per resource. id / createdAt / updatedAt are common to all.
 $Schema = [ordered]@{
   # Password columns are deliberately not listed, so they can never be read or written through the API.
-  members  = @{ Table = 'Members';  Cols = [ordered]@{ name = 'Name'; color = 'Color'; username = 'Username'; role = 'Role'; active = 'Active' } }
+  members  = @{ Table = 'Members';  Cols = [ordered]@{ name = 'Name'; color = 'Color'; username = 'Username'; role = 'Role'; active = 'Active'; pending = 'ApprovalPending' } }
   labels   = @{ Table = 'Labels';   Cols = [ordered]@{ name = 'Name'; color = 'Color' } }
   projects = @{ Table = 'Projects'; Cols = [ordered]@{ name = 'Name'; description = 'Description'; status = 'Status'; leadId = 'LeadId'; targetDate = 'TargetDate'; color = 'Color' } }
   issues   = @{ Table = 'Issues';   Cols = [ordered]@{ number = 'Number'; title = 'Title'; description = 'Description'; status = 'Status'; priority = 'Priority'; assigneeId = 'AssigneeId'; projectId = 'ProjectId'; dueDate = 'DueDate'; creatorId = 'CreatorId' } }
@@ -293,6 +296,7 @@ function ConvertTo-Item([string]$col, $row) {
   if ($col -eq 'members') {
     # Only whether a password exists is shared, never the password data itself
     $o['active'] = [bool]$o['active']
+    $o['pending'] = [bool]$o['pending']   # signed up, waiting for an admin to approve (TRK-34)
     $o['hasPassword'] = $null -ne $row['PasswordHash']
     $o['mustChangePassword'] = [bool]$row['MustChangePassword']
   }
@@ -585,7 +589,7 @@ function Get-SessionToken($req) { $c = $req.Cookies['tl_session']; if ($c) { $c.
 function Get-SessionUser($req) {
   $token = Get-SessionToken $req
   if (-not $token) { return $null }
-  $r = Invoke-Sql 'SELECT s.MemberId FROM dbo.Sessions s JOIN dbo.Members m ON m.Id = s.MemberId WHERE s.TokenHash = @H AND s.ExpiresAt > @Now AND m.Active = 1' @{ H = (Get-Sha256 $token); Now = (Get-Now) }
+  $r = Invoke-Sql 'SELECT s.MemberId FROM dbo.Sessions s JOIN dbo.Members m ON m.Id = s.MemberId WHERE s.TokenHash = @H AND s.ExpiresAt > @Now AND m.Active = 1 AND m.ApprovalPending = 0' @{ H = (Get-Sha256 $token); Now = (Get-Now) }
   if (-not $r.Count) { return $null }
   return Get-Account $r[0]['MemberId']
 }
@@ -621,8 +625,24 @@ function Add-Failure([string]$Username) {
   finally { [Threading.Monitor]::Exit($Failures.SyncRoot) }
 }
 
-#   GET  /api/auth/me        who is signed in (+ whether first-time setup is needed)
+# Sign-up (TRK-34) is on unless an admin switched it off.
+function Test-SignupOpen { [string](Get-Meta)['allowSignup'] -ne 'false' }
+# Counts a sign-up from this address; false when it has made too many in the last hour.
+function Add-SignupAttempt([string]$Address) {
+  [Threading.Monitor]::Enter($Signups.SyncRoot)
+  try {
+    $hourAgo = [DateTime]::UtcNow.AddHours(-1)
+    $recent = @(@($Signups[$Address]) | Where-Object { $_ -and $_ -gt $hourAgo })
+    if ($recent.Count -ge $SignupsPerHour) { $Signups[$Address] = $recent; return $false }
+    $Signups[$Address] = $recent + [DateTime]::UtcNow
+    return $true
+  }
+  finally { [Threading.Monitor]::Exit($Signups.SyncRoot) }
+}
+
+#   GET  /api/auth/me        who is signed in (+ whether first-time setup is needed, whether sign-up is open)
 #   POST /api/auth/setup     create the first admin (only while no account has a password)
+#   POST /api/auth/signup    { name, username, password } ask for an account; an admin must approve it
 #   POST /api/auth/login     { username, password }
 #   POST /api/auth/logout
 #   POST /api/auth/password  { currentPassword, newPassword }
@@ -630,7 +650,8 @@ function Invoke-Auth($ctx, [string]$action, $user) {
   $method = $ctx.Request.HttpMethod
   if ($action -eq 'me' -and $method -eq 'GET') {
     if ($user) { return New-Result 200 @{ signedIn = $true; user = $user } }
-    return New-Result 200 @{ signedIn = $false; setupNeeded = (Test-SetupNeeded) }
+    $setup = Test-SetupNeeded
+    return New-Result 200 @{ signedIn = $false; setupNeeded = $setup; signupOpen = (-not $setup -and (Test-SignupOpen)) }
   }
   if ($method -ne 'POST') { return New-Result 405 @{ error = 'Method not allowed' } }
   $b = Read-Body $ctx.Request
@@ -654,12 +675,44 @@ function Invoke-Auth($ctx, [string]$action, $user) {
       New-Session $ctx $id
       return New-Result 200 @{ signedIn = $true; user = (Get-Account $id) }
     }
+    'signup' {
+      # Anyone can ask for an account; it can't be used until an admin approves it (TRK-34)
+      if ((Test-SetupNeeded) -or -not (Test-SignupOpen)) { return New-Result 403 @{ error = 'Sign-up is switched off. Ask an admin to add you.' } }
+      $name = ([string]$b['name']).Trim(); $username = ([string]$b['username']).Trim().ToLower(); $pw = [string]$b['password']
+      if (-not $name) { return New-Result 400 @{ error = 'Name is required.' } }
+      if ($name.Length -gt 200) { return New-Result 400 @{ error = 'Name is too long.' } }
+      $err = (Test-UsernameRules $username) ?? (Test-PasswordRules $pw)
+      if ($err) { return New-Result 400 @{ error = $err } }
+      if (-not (Add-SignupAttempt $ctx.Request.RemoteEndPoint.Address.ToString())) {
+        return New-Result 429 @{ error = 'Too many sign-ups from here. Try again in an hour.' }
+      }
+      if ([int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.Members WHERE ApprovalPending = 1' -Scalar) -ge $MaxPendingSignups) {
+        return New-Result 429 @{ error = 'Too many sign-ups are waiting for approval. Try again later.' }
+      }
+      $taken = "The username '$username' is already taken."
+      if ([int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.Members WHERE Username = @U' @{ U = $username } -Scalar) -gt 0) { return New-Result 400 @{ error = $taken } }
+      $now = Get-Now; $id = New-Id 'm'
+      $colors = '#c96442', '#5b8def', '#3f9f6e', '#a970d6', '#d4932f', '#e5484d', '#3fb5b5', '#8a8780'
+      try {
+        Use-Tx {
+          Add-Item 'members' @{ id = $id; name = $name; color = ($colors | Get-Random); username = $username; role = 'member'; active = $true; pending = $true; createdAt = $now; updatedAt = $now }
+          Set-MemberPassword $id $pw $false
+        } | Out-Null
+      }
+      catch {
+        # Someone took the same username a moment earlier (the unique index caught it)
+        $ex = $_.Exception; while ($ex -and $ex -isnot [System.Data.SqlClient.SqlException]) { $ex = $ex.InnerException }
+        if ($ex -and $ex.Number -in 2627, 2601) { return New-Result 400 @{ error = $taken } }
+        throw
+      }
+      return New-Result 201 @{ pending = $true }
+    }
     'login' {
       $username = ([string]$b['username']).Trim().ToLower(); $pw = [string]$b['password']
       $bad = New-Result 401 @{ error = 'Wrong username or password.' }
       if (-not $username -or -not $pw) { return $bad }
       if (Test-Locked $username) { return New-Result 429 @{ error = "Too many wrong passwords. Try again in $LockMinutes minutes." } }
-      $r = Invoke-Sql 'SELECT Id, PasswordHash, PasswordSalt, PasswordIterations, Active FROM dbo.Members WHERE Username = @U' @{ U = $username }
+      $r = Invoke-Sql 'SELECT Id, PasswordHash, PasswordSalt, PasswordIterations, Active, ApprovalPending FROM dbo.Members WHERE Username = @U' @{ U = $username }
       $ok = $false
       if ($r.Count -and $r[0]['PasswordHash']) {
         $calc = Get-PasswordHash $pw $r[0]['PasswordSalt'] $r[0]['PasswordIterations']
@@ -667,6 +720,7 @@ function Invoke-Auth($ctx, [string]$action, $user) {
       }
       else { [void](Get-PasswordHash $pw ([byte[]]::new(16)) $PwIterations) }   # same delay whether or not the user exists
       if (-not $ok) { Add-Failure $username; return $bad }
+      if ($r[0]['ApprovalPending']) { return New-Result 403 @{ error = 'Your account is waiting for an admin to approve it.' } }
       if (-not $r[0]['Active']) { return New-Result 403 @{ error = 'This account has been deactivated. Ask an admin.' } }
       $Failures.Remove($username)
       New-Session $ctx $r[0]['Id']
@@ -731,6 +785,10 @@ function Test-MemberFields($fields, $cur) {
   }
   if ($fields.Contains('role') -and $fields['role'] -notin 'admin', 'member') { return 'Role must be admin or member.' }
   if ($fields.Contains('active')) { $fields['active'] = [bool]$fields['active'] }
+  if ($fields.Contains('pending')) {
+    # Only sign-up creates waiting accounts; admins can approve one (pending = false), not make one
+    if (-not $cur -or $fields['pending']) { $fields.Remove('pending') } else { $fields['pending'] = $false }
+  }
   return $null
 }
 
@@ -1007,7 +1065,13 @@ function Invoke-Api($ctx, [string[]]$parts) {
   if ($parts.Count -eq 2 -and $parts[1] -eq 'meta' -and $method -eq 'PATCH') {
     if ($user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = 'Only admins can change workspace settings.' } }
     $b = Read-Body $req
-    Use-Tx { foreach ($k in @($b.Keys)) { if ($k -in $EditableMeta) { Set-Meta $k $b[$k] } } } | Out-Null
+    Use-Tx {
+      foreach ($k in @($b.Keys)) {
+        if ($k -notin $EditableMeta) { continue }
+        $v = if ($k -eq 'allowSignup') { if ("$($b[$k])" -eq 'true') { 'true' } else { 'false' } } else { $b[$k] }
+        Set-Meta $k $v
+      }
+    } | Out-Null
     $m = Get-Meta; $m['currentUserId'] = $user.id
     return Send-Json $ctx 200 $m
   }
