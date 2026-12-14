@@ -474,3 +474,12 @@ table.conflict tbody th { color: var(--muted); font-weight: 500; width: 90px; }
   .search-box { width: 100%; }
   .btn-t { display: none; }
 }
+
+/* Viewer role (TRK-35): hide controls a Viewer can't use */
+#app.read-only [data-act=new-issue], #app.read-only [data-act=new-project], #app.read-only [data-act=edit-project],
+#app.read-only [data-act=delete-issue], #app.read-only .composer, #app.read-only .prop-btn.add { display: none !important; }
+#app.read-only .card-i { cursor: pointer; }
+#app.read-only [data-menu] { cursor: default; }
+#app.read-only [data-menu]:hover { background: none; }
+.view-only-note { margin-top: 18px; font-size: 13px; color: var(--muted); }
+.card .approve-role { flex: none; width: auto; height: 30px; padding: 0 8px; font-size: 13px; }

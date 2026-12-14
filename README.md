@@ -165,8 +165,9 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Signing up:** the sign-in screen has a **Create an account** link. Anyone can ask for an account
   with a name, username and password, but they can't sign in until an Admin approves it:
   - Admins see the requests in Settings → **Waiting for approval** (the Settings link shows how many).
-    **Approve** lets the person sign in. **Turn down** deletes the request.
-  - New accounts are always Members. An Admin can change the role after approving.
+    Pick **Member** or **Viewer** next to the request, then **Approve** to let the person sign in.
+    **Turn down** deletes the request.
+  - Nobody can sign up as an Admin. An Admin can change anyone's role later in Settings → Members.
   - People who are still waiting don't appear in assignee lists or the member list.
   - To stop requests, untick **Let people request an account** in Settings → Workspace. People
     already waiting stay listed until you approve or turn them down.
@@ -174,15 +175,18 @@ full-text indexes) can't go in a migration; run those by hand.
     10 requests an hour.
 - **Roles:**
 
-  | | Admin | Member |
-  |---|---|---|
-  | Issues: create, edit, delete | ✔ | ✔ |
-  | Projects: create, edit | ✔ | ✔ |
-  | Projects: delete | ✔ | |
-  | Comments | any | own only |
-  | Members, roles, passwords, labels, workspace settings | ✔ | |
+  | | Admin | Member | Viewer |
+  |---|---|---|---|
+  | See everything: overview, issues, board, projects, comments, people | ✔ | ✔ | ✔ |
+  | Issues: create, edit, move, delete | ✔ | ✔ | |
+  | Projects: create, edit | ✔ | ✔ | |
+  | Projects: delete | ✔ | | |
+  | Comments: add | ✔ | ✔ | |
+  | Comments: delete | any | own only | |
+  | Members, roles, passwords, labels, workspace settings | ✔ | | |
 
-  Rules are enforced by the server on every request; hidden buttons are only a convenience.
+  Viewers can still change their own password and theme. Rules are enforced by the server on every
+  request; hidden buttons are only a convenience.
 - **Security:** passwords are stored as PBKDF2-SHA256 hashes (210 000 iterations, per-user salt).
   The session cookie is `HttpOnly` and `SameSite=Strict`, and changes from other websites are refused.
   5 wrong passwords lock that username for 5 minutes. Changing your password or being deactivated

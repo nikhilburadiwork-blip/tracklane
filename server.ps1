@@ -754,9 +754,11 @@ function Invoke-Auth($ctx, [string]$action, $user) {
 
 # ---------- permissions (TRK-24) ----------
 # Admin: everything. Member: issues, projects (no delete), own comments; read-only members/labels/settings.
+# Viewer (TRK-35): can look at everything, can't change anything.
 # Returns an error message when not allowed, $null when allowed.
 function Test-Permission($user, [string]$Method, [string]$col, $cur) {
   if ($user.role -eq 'admin' -or $Method -eq 'GET') { return $null }
+  if ($user.role -ne 'member') { return 'Viewers can look but not make changes. Ask an admin for Member access.' }
   $no = "You don't have permission to do that. Ask an admin."
   switch ($col) {
     'issues'   { return $null }
@@ -783,7 +785,7 @@ function Test-MemberFields($fields, $cur) {
       $fields['username'] = $u
     }
   }
-  if ($fields.Contains('role') -and $fields['role'] -notin 'admin', 'member') { return 'Role must be admin or member.' }
+  if ($fields.Contains('role') -and $fields['role'] -notin 'admin', 'member', 'viewer') { return 'Role must be admin, member or viewer.' }
   if ($fields.Contains('active')) { $fields['active'] = [bool]$fields['active'] }
   if ($fields.Contains('pending')) {
     # Only sign-up creates waiting accounts; admins can approve one (pending = false), not make one

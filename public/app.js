@@ -47,6 +47,13 @@ const isOpen = (i) => i.status !== 'done' && i.status !== 'canceled';
 
 const me = () => S.user?.id ?? S.db.meta.currentUserId;   // the signed-in person (TRK-24)
 const isAdmin = () => S.user?.role === 'admin';
+const canEdit = () => S.user?.role === 'admin' || S.user?.role === 'member';   // Viewers (TRK-35) only look
+const ROLE_NAMES = { admin: 'Admin', member: 'Member', viewer: 'Viewer' };
+const roleName = (r) => ROLE_NAMES[r] || 'Member';
+const roleOptions = (cur) => Object.entries(ROLE_NAMES).reverse().map(([v, n]) => `<option value="${v}" ${(cur || 'member') === v ? 'selected' : ''}>${n}</option>`).join('');
+const VIEW_ONLY ='You have view-only access. Ask an admin for Member access to make changes.';
+// Clicks a Viewer can't use (the server refuses them anyway)
+const EDIT_ACTS = new Set(['new-issue', 'create-issue', 'comment', 'delete-comment', 'delete-issue', 'new-project', 'edit-project', 'save-project', 'delete-project']);
 // Issues are loaded a page at a time (TRK-22); every issue the app has seen is kept here by id.
 const issueCache = new Map();
 const remember = (list) => { for (const i of list || []) issueCache.set(i.id, i); return list; };
@@ -349,7 +356,7 @@ function render() {
   const r = parseRoute();
   S.ctx = { query: {}, defaults: {} };
   const main = page(r);
-  $('#app').className = S.rail ? 'rail' : '';
+  $('#app').className = (S.rail ? 'rail' : '') + (canEdit() ? '' : ' read-only');
   $('#app').innerHTML = `<aside class="sidebar ${S.navOpen ? 'open' : ''}">${sidebar(r)}</aside><div class="scrim" data-act="close-nav"></div><main>${main}</main>`;
   const t = $('#f-title'); if (t) autosize(t);
   const d = $('#f-desc'); if (d) autosize(d);
@@ -612,7 +619,7 @@ function boardHtml(cols) {
   }).join('')}</div>`;
 }
 function cardHtml(i) {
-  return `<div class="card-i" draggable="true" data-open="${i.id}">
+  return `<div class="card-i" draggable="${canEdit()}" data-open="${i.id}">
     <div class="ci-top"><span class="key">${issueKey(i)}</span><span class="spacer"></span>
       <button class="ib sm" data-menu="assignee" data-id="${i.id}">${avatar(i.assigneeId, 'xs')}</button></div>
     <div class="ci-title">${statusIcon(i.status)}<span>${esc(i.title)}</span></div>
@@ -650,6 +657,7 @@ function issuePage(key) {
   const iss = byId('issues', d.issue.id) || d.issue;
   const proj = byId('projects', iss.projectId);
   const feed = d.comments;
+  const ro = canEdit() ? '' : 'readonly';
   return `
   <header class="page-head slim"><div class="page-head-row">${navToggle()}
     <nav class="crumbs"><a href="#/issues">Issues</a>${proj ? `${I.chevR}<a href="#/projects/${proj.id}">${esc(proj.name)}</a>` : ''}${I.chevR}<span class="cur">${issueKey(iss)}</span></nav>
@@ -659,13 +667,14 @@ function issuePage(key) {
   </div></header>
   <div class="issue-layout">
     <article class="issue-main">
-      <textarea class="issue-title" id="f-title" rows="1" data-id="${iss.id}" aria-label="Title">${esc(iss.title)}</textarea>
-      <textarea class="issue-desc" id="f-desc" data-id="${iss.id}" placeholder="Add a description…" aria-label="Description">${esc(iss.description || '')}</textarea>
+      <textarea class="issue-title" id="f-title" rows="1" data-id="${iss.id}" aria-label="Title" ${ro}>${esc(iss.title)}</textarea>
+      <textarea class="issue-desc" id="f-desc" data-id="${iss.id}" placeholder="${ro ? 'No description' : 'Add a description…'}" aria-label="Description" ${ro}>${esc(iss.description || '')}</textarea>
       <div class="activity"><h3>Activity</h3>
         <div class="feed">
           <div class="feed-item">${avatar(iss.creatorId, 'xs')}<span><b>${esc(member(iss.creatorId)?.name || 'Someone')}</b> created the issue</span><span class="when">${relTime(iss.createdAt)}</span></div>
           ${feed.map(feedItem).join('')}
         </div>
+        ${ro ? '<p class="view-only-note">You have view-only access, so you can read comments but not add them.</p>' : ''}
         <div class="composer">${avatar(me(), 'sm')}
           <div class="comment-box"><textarea id="f-comment" placeholder="Leave a comment…"></textarea>
             <div class="comment-actions"><span class="hint" style="margin-right:auto">Ctrl+Enter to send</span><button class="btn primary sm" data-act="comment" data-id="${iss.id}">Comment</button></div></div>
@@ -688,7 +697,7 @@ function feedItem(c) {
   const who = esc(member(c.authorId)?.name || 'Someone');
   if (c.kind === 'activity') return `<div class="feed-item">${avatar(c.authorId, 'xs')}<span><b>${who}</b> ${activityText(c)}</span><span class="when">${relTime(c.createdAt)}</span></div>`;
   return `<div class="comment"><div class="comment-head">${avatar(c.authorId, 'xs')}<b>${who}</b><span class="when">${relTime(c.createdAt)}</span>
-    ${c.authorId === me() || isAdmin() ? `<button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button>` : ''}</div>
+    ${(c.authorId === me() && canEdit()) || isAdmin() ? `<button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button>` : ''}</div>
     <div class="comment-body">${esc(c.body).replace(/\n/g, '<br>')}</div></div>`;
 }
 function propsPanel(i) {
@@ -700,7 +709,7 @@ function propsPanel(i) {
     ${prop('Assignee', `<button class="prop-btn" data-menu="assignee" data-id="${i.id}">${avatar(i.assigneeId, 'xs')} ${esc(member(i.assigneeId)?.name || 'Unassigned')}</button>`)}
     ${prop('Labels', `<div class="prop-labels">${labelsHtml(i)}<button class="prop-btn add" data-menu="labels" data-id="${i.id}">${I.plus}${(i.labelIds || []).length ? '' : 'Add label'}</button></div>`)}
     ${prop('Project', `<button class="prop-btn" data-menu="project" data-id="${i.id}">${p ? dot(p.color) : I.projects} ${esc(p?.name || 'No project')}</button>`)}
-    ${prop('Due date', `<input type="date" class="prop-date" data-id="${i.id}" value="${esc(i.dueDate || '')}">`)}
+    ${prop('Due date', `<input type="date" class="prop-date" data-id="${i.id}" value="${esc(i.dueDate || '')}" ${canEdit() ? '' : 'disabled'}>`)}
   </div>
   <div class="side-meta">Created ${relTime(i.createdAt)} by ${esc(member(i.creatorId)?.name || 'someone')}<br>Updated ${relTime(i.updatedAt)}</div>`;
 }
@@ -856,12 +865,12 @@ function paletteItems(q) {
   const ql = q.trim().toLowerCase();
   const go = (label, hash, icon) => ({ label, icon, group: 'Navigate', run: () => { location.hash = hash; } });
   const cmds = [
-    { label: 'Create new issue', icon: I.plus, group: 'Actions', hint: 'C', run: () => openNewIssue() },
-    { label: 'Create new project', icon: I.projects, group: 'Actions', run: () => openProjectModal() },
+    canEdit() && { label: 'Create new issue', icon: I.plus, group: 'Actions', hint: 'C', run: () => openNewIssue() },
+    canEdit() && { label: 'Create new project', icon: I.projects, group: 'Actions', run: () => openProjectModal() },
     { label: 'Switch theme', icon: themeIcon(), group: 'Actions', run: () => cycleTheme() },
     go('Go to Overview', '#/overview', I.home), go('Go to My issues', '#/my-issues', I.me), go('Go to Issues', '#/issues', I.issues),
     go('Go to Projects', '#/projects', I.projects), go('Go to Settings', '#/settings', I.settings),
-  ].filter((x) => !ql || x.label.toLowerCase().includes(ql));
+  ].filter((x) => x && (!ql || x.label.toLowerCase().includes(ql)));
   // Issues come from the server (searchPalette); until they arrive only commands show.
   const issues = (S.pal.fq === q.trim() && S.pal.found ? S.pal.found : [])
     .map((i) => ({ label: i.title, key: issueKey(i), icon: statusIcon(i.status), group: ql ? 'Issues' : 'Recent issues', run: () => { location.hash = '#/issue/' + issueKey(i); } }));
@@ -1004,7 +1013,6 @@ function settingsPage() {
   const useCount = (id) => S.db.stats.labelUse[id] || 0;
   const admin = isAdmin();
   const pending = S.db.members.filter((x) => x.pending);
-  const roleName = (r) => (r === 'admin' ? 'Admin' : 'Member');
   const signInState = (x) => (!x.active ? '<span class="tag bad">Deactivated</span>'
     : !x.username ? '<span class="tag">No sign-in</span>'
     : !x.hasPassword ? '<span class="tag warn">No password yet</span>'
@@ -1015,7 +1023,7 @@ function settingsPage() {
         <div class="mr-main">${avatar(x.id, 'sm')}
           <input class="inline" data-member="${x.id}" value="${esc(x.name)}" title="Name">
           <input class="inline mono" data-member-username="${x.id}" value="${esc(x.username || '')}" placeholder="add username" title="Username used to sign in" autocomplete="off">
-          <select data-member-role="${x.id}" ${x.id === me() ? 'disabled title="You can\'t change your own role"' : ''}><option value="member" ${x.role !== 'admin' ? 'selected' : ''}>Member</option><option value="admin" ${x.role === 'admin' ? 'selected' : ''}>Admin</option></select></div>
+          <select data-member-role="${x.id}" ${x.id === me() ? 'disabled title="You can\'t change your own role"' : 'title="Role"'}>${roleOptions(x.role)}</select></div>
         <div class="mr-sub">${signInState(x)}<span class="muted">${openCount(x.id)} open</span><span class="spacer"></span>
           ${x.id === me() ? '<span class="muted">This is you</span>' : `
             <button class="btn ghost sm" data-act="set-password" data-id="${x.id}" title="Set a temporary password">Set password</button>
@@ -1028,7 +1036,7 @@ function settingsPage() {
     <div class="filters" style="padding:8px 0 0;border:0"></div></header>
   <div class="settings">
     <section class="card"><h2>Your account</h2>
-      <p>Signed in as <b>${esc(S.user?.name || '')}</b> (<code>${esc(S.user?.username || '')}</code>) · ${roleName(S.user?.role)}</p>
+      <p>Signed in as <b>${esc(S.user?.name || '')}</b> (<code>${esc(S.user?.username || '')}</code>) · ${roleName(S.user?.role)}${canEdit() ? '' : ' <span class="muted">(view only: ask an admin if you need to make changes)</span>'}</p>
       <form class="form-row" id="pw-form" autocomplete="off">
         <label>Current password${pwInput('name="currentPassword" autocomplete="current-password" required')}</label>
         <label>New password${pwInput('name="newPassword" autocomplete="new-password" minlength="8" required')}</label>
@@ -1043,8 +1051,9 @@ function settingsPage() {
       <label class="check-row"><input type="checkbox" data-meta-bool="allowSignup" ${m.allowSignup !== 'false' ? 'checked' : ''} ${admin ? '' : 'disabled'}>
         <span>Let people request an account from the sign-in screen<span class="muted"> — an admin approves each one</span></span></label></section>
     ${admin && pending.length ? `<section class="card attention"><h2>Waiting for approval <span class="tag warn">${pending.length}</span></h2>
-      <p>These people asked for an account. Approve someone you know to let them sign in as a Member. Turning a request down removes it.</p>
+      <p>These people asked for an account. Approve someone you know to let them sign in, as a <b>Member</b> (can make changes) or a <b>Viewer</b> (can only look). Turning a request down removes it.</p>
       <div>${pending.map((x) => `<div class="list-row">${avatar(x.id, 'sm')}<span style="flex:1"><b>${esc(x.name)}</b> <code>${esc(x.username)}</code> <span class="muted">asked ${relTime(x.createdAt)}</span></span>
+        <select class="approve-role" data-approve-role="${x.id}" title="Role after approval"><option value="member" selected>Member</option><option value="viewer">Viewer</option></select>
         <button class="btn primary sm" data-act="approve-member" data-id="${x.id}">Approve</button>
         <button class="btn ghost sm danger" data-act="reject-member" data-id="${x.id}">Turn down</button></div>`).join('')}</div></section>` : ''}
     <section class="card"><h2>Members</h2>
@@ -1140,7 +1149,8 @@ const actions = {
   'show-login': () => authScreen('login'),
   'approve-member': (t) => {
     const m = member(t.dataset.id); if (!m) return;
-    mutate(() => api.update('members', m.id, { pending: false }), `${m.name} can now sign in`);
+    const role = $(`[data-approve-role="${m.id}"]`)?.value === 'viewer' ? 'viewer' : 'member';
+    mutate(() => api.update('members', m.id, { pending: false, role }), `${m.name} can now sign in as a ${roleName(role)}`);
   },
   'reject-member': (t) => {
     const m = member(t.dataset.id);
@@ -1166,6 +1176,7 @@ document.addEventListener('click', (e) => {
   const t = e.target.closest('[data-act],[data-menu],[data-open],[data-pal]');
   if (!t) return;
   if (t.dataset.pal !== undefined) return runPalette(+t.dataset.pal);
+  if (!canEdit() && (t.dataset.menu || EDIT_ACTS.has(t.dataset.act))) { e.preventDefault(); e.stopPropagation(); return toast(VIEW_ONLY); }
   if (t.dataset.menu) { e.preventDefault(); e.stopPropagation(); return openPropMenu(t, t.dataset.menu, t.dataset.id); }
   if (t.dataset.act) { e.preventDefault(); return actions[t.dataset.act]?.(t, e); }
   if (t.dataset.open) { const i = byId('issues', t.dataset.open); if (i) location.hash = '#/issue/' + issueKey(i); }
@@ -1201,7 +1212,7 @@ document.addEventListener('keydown', (e) => {
   if (tg.id === 'new-label' && e.key === 'Enter') { e.preventDefault(); actions['add-label'](); return; }
 
   if (typing || mod || e.altKey || S.modal) return;
-  if (e.key === 'c') { e.preventDefault(); openNewIssue(); }
+  if (e.key === 'c') { e.preventDefault(); if (canEdit()) openNewIssue(); else toast(VIEW_ONLY); }
   else if (e.key === '/') { const s = $('#issue-search'); if (s) { e.preventDefault(); s.focus(); } }
 });
 
@@ -1245,6 +1256,7 @@ document.addEventListener('change', (e) => {
 // Board drag & drop
 document.addEventListener('dragstart', (e) => {
   const c = e.target.closest?.('.card-i'); if (!c) return;
+  if (!canEdit()) { e.preventDefault(); return; }
   e.dataTransfer.setData('text/plain', c.dataset.open); e.dataTransfer.effectAllowed = 'move';
   c.classList.add('dragging');
 });
