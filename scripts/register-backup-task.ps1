@@ -40,7 +40,7 @@ $settings  = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopIfGoingOn
 $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
-  -Description 'Backs up the Tracklane SQL Server database (scripts\backup.ps1).' -Force | Out-Null
+  -Description 'Backs up the Ticker SQL Server database (scripts\backup.ps1).' -Force | Out-Null
 
 Write-Host "Scheduled '$TaskName' daily at $At (keeps $Keep backups)."
 Write-Host "Run it now with:  Start-ScheduledTask -TaskName '$TaskName'"

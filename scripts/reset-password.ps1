@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Set a temporary password for a Tracklane account, e.g. when the only admin is locked out.
+  Set a temporary password for a Ticker account, e.g. when the only admin is locked out.
 
 .DESCRIPTION
   Connects to SQL Server with your Windows account (so only people who can already change
@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Data.SqlClient
 
 $cs = $env:TRACKLANE_CONNECTION_STRING
-if (-not $cs) { $cs = "Server=$SqlServer;Database=$Database;Integrated Security=True;TrustServerCertificate=True;Application Name=Tracklane reset-password" }
+if (-not $cs) { $cs = "Server=$SqlServer;Database=$Database;Integrated Security=True;TrustServerCertificate=True;Application Name=Ticker reset-password" }
 $conn = [System.Data.SqlClient.SqlConnection]::new($cs)
 $conn.Open()
 try {

@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tracklane — a local issue tracker
+   Ticker — a local issue tracker
    Vanilla JS single-page app. Talks to server.ps1 via /api/*.
    ===================================================================== */
 
@@ -284,7 +284,7 @@ async function mutate(fn, okMsg) {
   }
 }
 /** Ask the server which database it is using; shown as a badge in the sidebar
- *  and as a banner while the database (or the Tracklane server) is unreachable. */
+ *  and as a banner while the database (or the Ticker server) is unreachable. */
 async function refreshHealth() {
   const before = JSON.stringify(S.health);
   const wasDown = S.health && !S.health.ok;
@@ -310,7 +310,7 @@ function showOffline(h) {
   }
   b.hidden = !!h?.ok;
   if (!h?.ok) {
-    b.innerHTML = `${I.alert}<span><b>${h?.serverDown ? "Can't reach the Tracklane server." : "Can't reach the database."}</b>
+    b.innerHTML = `${I.alert}<span><b>${h?.serverDown ? "Can't reach the Ticker server." : "Can't reach the database."}</b>
       Changes won't be saved until it's back. Retrying automatically…</span>`;
   }
 }
@@ -362,7 +362,7 @@ function render() {
   const d = $('#f-desc'); if (d) autosize(d);
   updateCount();
   watchMore();
-  document.title = pageTitle(r) + ' · Tracklane';
+  document.title = pageTitle(r) + ' · Ticker';
 }
 function page(r) {
   switch (r.name) {
@@ -378,7 +378,7 @@ function page(r) {
 function pageTitle(r) {
   if (r.name === 'issue') { const i = V.kind === 'issue' ? V.data?.issue : null; return i ? `${issueKey(i)} ${i.title}` : 'Issue'; }
   if (r.name === 'projects' && r.arg) return byId('projects', r.arg)?.name || 'Project';
-  return { overview: 'Overview', 'my-issues': 'My issues', issues: 'Issues', projects: 'Projects', settings: 'Settings' }[r.name] || 'Tracklane';
+  return { overview: 'Overview', 'my-issues': 'My issues', issues: 'Issues', projects: 'Projects', settings: 'Settings' }[r.name] || 'Ticker';
 }
 const navToggle = () => `<button class="ib nav-toggle" data-act="toggle-nav" title="Menu">${I.menu}</button>`;
 const notFound = (msg) => `<div class="empty"><h3>${esc(msg)}</h3><p>It may have been deleted.</p><a class="btn" href="#/issues">Back to issues</a></div>`;
@@ -1063,14 +1063,14 @@ function settingsPage() {
     <section class="card"><h2>Labels</h2><p>Use labels to categorise issues.${admin ? '' : ' Only admins can add or delete labels.'}</p>
       <div>${S.db.labels.map((l) => `<div class="list-row">${dot(l.color)}<span style="flex:1">${esc(l.name)}</span><span class="muted">${useCount(l.id)} issues</span>${admin ? `<button class="ib sm" data-act="delete-label" data-id="${l.id}" title="Delete label">${I.trash}</button>` : ''}</div>`).join('')}</div>
       ${admin ? `<div class="add-row"><input type="color" id="new-label-color" value="#8e6fd8" title="Label color"><input type="text" id="new-label" placeholder="Label name"><button class="btn" data-act="add-label">${I.plus} Add label</button></div>` : ''}</section>
-    <section class="card"><h2>Appearance</h2><p>Choose how Tracklane looks on this device.</p>
+    <section class="card"><h2>Appearance</h2><p>Choose how Ticker looks on this device.</p>
       <div class="seg">${[['system', I.monitor, 'System'], ['light', I.sun, 'Light'], ['dark', I.moon, 'Dark']].map(([k, ic, n]) => `<button class="${S.theme === k ? 'on' : ''}" data-act="theme" data-theme="${k}">${ic}${n}</button>`).join('')}</div></section>
     <section class="card"><h2>Data</h2>
       <p>${S.health?.ok
         ? `Stored in <b>${esc(S.health.engine)}</b> on <code>${esc(S.health.server)}</code>, database <code>${esc(S.health.database)}</code> (version ${esc(S.health.version)}).`
         : 'The database is not reachable right now.'}
         Download a JSON copy any time as an extra backup.</p>
-      <a class="btn" href="/api/export" download="tracklane-backup.json">Download backup</a></section>
+      <a class="btn" href="/api/export" download="ticker-backup.json">Download backup</a></section>
   </div>`;
 }
 
@@ -1230,7 +1230,7 @@ document.addEventListener('focusout', (e) => {
     const i = byId('issues', t.dataset.id); const v = t.value.trim();
     if (!i) return;
     if (!v) { t.value = i.title; autosize(t); return; }
-    if (v !== i.title) saveQuiet(i.id, { title: v }).then(() => { document.title = `${issueKey(i)} ${v} · Tracklane`; });
+    if (v !== i.title) saveQuiet(i.id, { title: v }).then(() => { document.title = `${issueKey(i)} ${v} · Ticker`; });
   } else if (t.id === 'f-desc') {
     const i = byId('issues', t.dataset.id);
     if (i && t.value !== (i.description || '')) { clearTimeout(timers.desc); saveQuiet(i.id, { description: t.value }); }
@@ -1292,8 +1292,8 @@ function togglePassword(btn) {
   const end = input.value.length; input.setSelectionRange(end, end);
 }
 const AUTH_COPY = {
-  login:  { title: 'Sign in to Tracklane', button: 'Sign in' },
-  setup:  { title: 'Set up Tracklane', button: 'Create admin account',
+  login:  { title: 'Sign in to Ticker', button: 'Sign in' },
+  setup:  { title: 'Set up Ticker', button: 'Create admin account',
             intro: 'Create the first account. It becomes the Admin, who can add everyone else.' },
   change: { title: 'Choose a new password', button: 'Save new password',
             intro: 'You signed in with a temporary password. Choose your own to continue.' },
@@ -1325,7 +1325,7 @@ function authScreen(mode, notice = '') {
   }[mode];
   $('#app').className = '';
   $('#app').innerHTML = `<div class="auth"><form class="auth-card" id="auth-form" data-mode="${mode}">
-      <div class="auth-logo">${LOGO}<span>Tracklane</span></div>
+      <div class="auth-logo">${LOGO}<span>Ticker</span></div>
       <h1>${c.title}</h1>
       ${c.intro ? `<p class="muted">${c.intro}</p>` : ''}
       ${notice ? `<p class="auth-notice">${esc(notice)}</p>` : ''}
@@ -1336,7 +1336,7 @@ function authScreen(mode, notice = '') {
       ${mode === 'login' && S.signupOpen ? '<p class="auth-alt">New here? <a href="#" data-act="show-signup">Create an account</a></p>' : ''}
       ${mode === 'signup' ? '<p class="auth-alt">Already have an account? <a href="#" data-act="show-login">Sign in</a></p>' : ''}
     </form></div>`;
-  document.title = c.title + ' · Tracklane';
+  document.title = c.title + ' · Ticker';
   ($('#auth-form [autofocus]') || $('#auth-form input'))?.focus();
 }
 async function submitAuth(form) {
@@ -1397,7 +1397,7 @@ async function start() {
   let who;
   try { who = await api.call('GET', '/api/auth/me'); }
   catch (e) {
-    $('#app').innerHTML = `<div class="boot"><div><h2 style="font-family:var(--serif);font-weight:500">Can't load Tracklane</h2>
+    $('#app').innerHTML = `<div class="boot"><div><h2 style="font-family:var(--serif);font-weight:500">Can't load Ticker</h2>
       <p class="muted">${esc(e.message)}</p>
       <p class="muted">Make sure <code>start.cmd</code> is running and the SQL Server service is started.</p>
       <p class="muted">Retrying automatically every 5 seconds…</p></div></div>`;
