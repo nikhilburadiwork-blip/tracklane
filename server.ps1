@@ -42,6 +42,10 @@ $MaxPendingSignups = 25                                            # sign-ups wa
 $SignupsPerHour    = 10                                            # ...and per address per hour (TRK-34)
 $Signups      = [hashtable]::Synchronized(@{})                      # address -> recent sign-up times, shared by all worker threads
 $WorkdayHours = 8                                                  # a normal day, used to suggest timesheet hours (TRK-38)
+$LongWeekHours = 45                                                # burnout radar (TRK-40): a week over this many hours is long...
+$LongWeekRun   = 3                                                 # ...and this many long weeks in a row gets flagged
+$NoLeaveDays   = 90                                                # ...as does going this many days without a day of leave
+$RadarWeeks    = 8                                                 # weeks of history the radar shows
 $SessionDays  = 7
 $MaxFailures  = 5                                                  # wrong passwords before a username is locked...
 $LockMinutes  = 5                                                  # ...for this long
@@ -443,6 +447,53 @@ GROUP BY DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate) ORDE
     approved = [double](Get-Sum $rows 'approved')
   }
 }
+# Burnout radar (TRK-40, admins only): everyone's hours for the last few weeks, flagging long runs of
+# long weeks and long stretches without leave. The current week counts only once it's already long.
+function Get-BurnoutRadar {
+  $today = [datetime]::Today
+  $cur = Get-WeekStart ''
+  $first = $cur.AddDays(-7 * ($RadarWeeks - 1))
+  $weekKeys = @(0..($RadarWeeks - 1) | ForEach-Object { $first.AddDays(7 * $_).ToString('yyyy-MM-dd') })
+  $hours = @{}
+  foreach ($r in (Invoke-Sql @'
+SELECT MemberId, DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate) AS wk, SUM(Hours) AS hours
+FROM dbo.TimeEntries WHERE WorkDate >= @A
+GROUP BY MemberId, DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate)
+'@ @{ A = $first })) { $hours["$($r['MemberId'])|$($r['wk'])"] = [double]$r['hours'] }
+  $lastLeave = @{}; foreach ($r in (Invoke-Sql 'SELECT MemberId, MAX(LeaveDate) AS d FROM dbo.TimeLeave WHERE LeaveDate <= @T GROUP BY MemberId' @{ T = $today })) { $lastLeave[$r['MemberId']] = $r['d'] }
+  $firstDay = @{}; foreach ($r in (Invoke-Sql 'SELECT MemberId, MIN(WorkDate) AS d FROM dbo.TimeEntries GROUP BY MemberId')) { $firstDay[$r['MemberId']] = $r['d'] }
+  $people = [System.Collections.Generic.List[object]]::new()
+  foreach ($m in (Invoke-Sql "SELECT Id FROM dbo.Members WHERE Active = 1 AND ApprovalPending = 0 AND Role IN ('admin', 'member')")) {
+    $id = $m['Id']
+    $weeks = @(foreach ($k in $weekKeys) { [ordered]@{ weekStart = $k; hours = [double]($hours["$id|$k"] ?? 0) } })
+    $streak = 0
+    for ($i = $weeks.Count - 1; $i -ge 0; $i--) {
+      if ($weeks[$i].hours -gt $LongWeekHours) { $streak++ }
+      elseif ($i -eq $weeks.Count - 1) { continue }   # this week isn't over yet
+      else { break }
+    }
+    # Days without leave, counted from the last leave day, or from their first timesheet day if they never took any
+    $since = $lastLeave[$id] ?? $firstDay[$id]
+    $sinceDays = if ($since) { [int]($today - [datetime]::ParseExact($since, 'yyyy-MM-dd', $null)).TotalDays } else { $null }
+    $recent = ($weeks | Select-Object -Last 4 | Where-Object { $_.hours -gt 0 }).Count -gt 0
+    $flags = [System.Collections.Generic.List[string]]::new()
+    if ($streak -ge $LongWeekRun) { $flags.Add("$streak weeks in a row over $LongWeekHours h") }
+    if ($recent -and $null -ne $sinceDays -and $sinceDays -ge $NoLeaveDays) {
+      $flags.Add($(if ($lastLeave[$id]) { "No leave in $sinceDays days" } else { "No leave since starting timesheets $sinceDays days ago" }))
+    }
+    $worked = @($weeks | Where-Object { $_.hours -gt 0 })
+    $people.Add([ordered]@{
+      memberId = $id; weeks = $weeks; streak = $streak; lastLeave = $lastLeave[$id]; daysWithoutLeave = $sinceDays
+      average = $(if ($worked.Count) { [Math]::Round((Get-Sum $worked 'hours') / $worked.Count, 1) } else { 0.0 })
+      flags = @($flags)
+    })
+  }
+  $sorted = @($people | Sort-Object @{ e = { $_.flags.Count }; Descending = $true }, @{ e = { $_.streak }; Descending = $true }, @{ e = { $_.average }; Descending = $true })
+  [ordered]@{
+    weeks = $weekKeys; people = $sorted; flagged = @($sorted | Where-Object { $_.flags.Count }).Count
+    limits = [ordered]@{ weekHours = $LongWeekHours; weeksInARow = $LongWeekRun; daysWithoutLeave = $NoLeaveDays }
+  }
+}
 # Suggested hours for the empty days of a week, from what the person did in Ticker (TRK-38).
 # Each status change, comment or issue created counts as one touch on that issue that day. A past
 # or current weekday with no hours, not marked as leave, gets a normal day split across the
@@ -842,6 +893,8 @@ FROM dbo.Issues
     $c['issue'] = [ordered]@{ id = $r['IssueId']; number = $r['IssueNumber']; title = $r['IssueTitle'] }
     $c
   })
+  # Only admins hear about people who may be overworked, and only when someone is (TRK-40)
+  if ($User.role -eq 'admin') { $o.watch = @((Get-BurnoutRadar).people | Where-Object { $_.flags.Count }) }
   return $o
 }
 
@@ -1459,6 +1512,10 @@ function Invoke-Api($ctx, [string[]]$parts) {
   }
   if ($parts[1] -eq 'estimates' -and $parts.Count -eq 2 -and $method -eq 'GET') {
     return Send-Json $ctx 200 (Get-EstimateReport ([string]$req.QueryString['by']))
+  }
+  if ($parts[1] -eq 'workload' -and $parts.Count -eq 2 -and $method -eq 'GET') {
+    if ($user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = 'Only admins can see the workload radar.' } }
+    return Send-Json $ctx 200 (Get-BurnoutRadar)
   }
   if ($parts.Count -gt 3) { return Send-Json $ctx 404 @{ error = 'Not found' } }
 

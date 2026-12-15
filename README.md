@@ -98,6 +98,7 @@ The app reads through a few small endpoints instead of downloading everything:
 | `GET /api/timesheet/suggest?week=2026-12-14` | suggested hours for your empty days, from your activity that week |
 | `GET /api/hours?from=&to=&by=project` | the hours report, grouped by `project`, `member` or `issue` |
 | `GET /api/estimates?by=project` | done issues with an estimate: estimated vs actual hours, grouped by `project` or `label`, plus the biggest overruns |
+| `GET /api/workload` | admins only: everyone's hours for the last 8 weeks, long-week streaks, last leave day and any flags |
 | `GET /api/export` | everything as one JSON file, timesheets included (Settings → Download backup) |
 
 You can open the data in SSMS or Azure Data Studio, or query it directly:
@@ -200,6 +201,7 @@ full-text indexes) can't go in a migration; run those by hand.
   | Comments: delete | any | own only | |
   | Timesheet: log own hours and leave, submit the week | ✔ | ✔ | |
   | Timesheet: see anyone's, approve or reopen a week | ✔ | | |
+  | Workload radar (who may be overworked) | ✔ | | |
   | Hours report | ✔ | ✔ | ✔ |
   | Members, roles, passwords, labels, workspace settings | ✔ | | |
 
@@ -237,6 +239,9 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Estimates**: give an issue an estimate in hours (on the issue page or when creating it). Lists, the
   board and the timesheet show hours logged against it, in red once it goes over; project pages show
   logged hours against the total estimate.
+- **Workload radar** (admins only): quietly flags anyone logging more than 45 h a week for 3 weeks
+  running, or with no leave for 90 days. Flagged people show in a "Worth a check-in" card on the
+  Overview; the Hours page has everyone's last 8 weeks. The limits are settings at the top of `server.ps1`.
 - **Settings**: your account and password, workspace name, issue ID prefix, members and their sign-in, labels, theme, backup download
 - **Loads only what's on screen**: lists and board columns load 50 issues at a time and fetch more as you scroll; search, filters, counts and the overview are worked out by the database
 - **Collapsible sidebar** (icon-only mode) with a database connection badge
