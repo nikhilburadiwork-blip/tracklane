@@ -62,7 +62,7 @@ On first start the server:
 | `Projects` | projects (`LeadId` → `Members`) |
 | `Issues` | issues (`AssigneeId`/`CreatorId` → `Members`, `ProjectId` → `Projects`) |
 | `IssueLabels` | many-to-many link between issues and labels |
-| `Comments` | comments and change history (`IssueId` → `Issues`, cascade delete) |
+| `Comments` | comments and change history (`IssueId` → `Issues`, cascade delete); `WorkDate` marks a note written on the timesheet for that day |
 | `IssueBlocks` | which issue blocks which (TRK-45) |
 | `TimeEntries` | hours per person, issue and day (people and issues with hours can't be deleted) |
 | `TimeLeave` | days a person marked as leave |
@@ -201,15 +201,15 @@ full-text indexes) can't go in a migration; run those by hand.
   | Issues: create, edit, move, delete | ✔ | ✔ | |
   | Projects: create, edit | ✔ | ✔ | |
   | Projects: delete | ✔ | | |
-  | Comments: add | ✔ | ✔ | |
-  | Comments: delete | any | own only | |
-  | Timesheet: log own hours and leave, submit the week | ✔ | ✔ | |
+  | Comments: add | ✔ | ✔ | ✔ |
+  | Comments: delete | any | own only | own only |
+  | Timesheet: log own hours and leave, add notes, submit the week | ✔ | ✔ | ✔ |
   | Timesheet: see anyone's, approve or reopen a week | ✔ | | |
   | Workload radar (who may be overworked) | ✔ | | |
   | Hours report | ✔ | ✔ | ✔ |
   | Members, roles, passwords, labels, workspace settings | ✔ | | |
 
-  Viewers can still change their own password and theme. Rules are enforced by the server on every
+  Viewers can still change their own password and theme, comment, and keep their own timesheet (TRK-47). Rules are enforced by the server on every
   request; hidden buttons are only a convenience.
 - **Security:** passwords are stored as PBKDF2-SHA256 hashes (210 000 iterations, per-user salt).
   The session cookie is `HttpOnly` and `SameSite=Strict`, and changes from other websites are refused.
@@ -240,6 +240,9 @@ full-text indexes) can't go in a migration; run those by hand.
   **Suggest hours** fills empty past weekdays from what you did in Ticker that day (status changes,
   comments, issues you created): a normal 8-hour day is split across those issues by how much you did
   on each. Suggestions show faintly until you **Accept** them, and never overwrite hours you typed.
+  The note button next to each issue adds a **note** for a day ("what I did"). It is posted as a comment
+  on the issue, marked "Timesheet note for Mon 14 Dec", and listed on the timesheet. Viewers can
+  log time and add notes too, so people who only need to report hours don't need Member access.
 - **Hours** (P&L, hours only for now): total and approved hours for this week, last week, this month,
   last month, this year or any dates, grouped by project, person or issue, with hours per week.
   **Estimates vs actual** compares the estimate on each finished issue with the hours logged on it,

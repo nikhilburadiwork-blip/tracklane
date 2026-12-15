@@ -59,7 +59,7 @@ $Schema = [ordered]@{
   labels   = @{ Table = 'Labels';   Cols = [ordered]@{ name = 'Name'; color = 'Color' } }
   projects = @{ Table = 'Projects'; Cols = [ordered]@{ name = 'Name'; description = 'Description'; status = 'Status'; leadId = 'LeadId'; targetDate = 'TargetDate'; color = 'Color' } }
   issues   = @{ Table = 'Issues';   Cols = [ordered]@{ number = 'Number'; title = 'Title'; description = 'Description'; status = 'Status'; priority = 'Priority'; assigneeId = 'AssigneeId'; projectId = 'ProjectId'; dueDate = 'DueDate'; creatorId = 'CreatorId'; estimate = 'EstimateHours' } }
-  comments = @{ Table = 'Comments'; Cols = [ordered]@{ kind = 'Kind'; issueId = 'IssueId'; authorId = 'AuthorId'; body = 'Body'; field = 'Field'; from = 'FromValue'; to = 'ToValue' } }
+  comments = @{ Table = 'Comments'; Cols = [ordered]@{ kind = 'Kind'; issueId = 'IssueId'; authorId = 'AuthorId'; body = 'Body'; field = 'Field'; from = 'FromValue'; to = 'ToValue'; workDate = 'WorkDate' } }
 }
 
 # Database changes live in ./migrations as numbered .sql files (see "Database changes" in README.md).
@@ -409,8 +409,11 @@ WHERE i.Id IN (SELECT IssueId FROM dbo.TimeEntries WHERE MemberId = @M AND WorkD
 ORDER BY CASE i.Priority WHEN 0 THEN 5 ELSE i.Priority END, i.Number
 '@ $p)) { $issues.Add((ConvertTo-Item 'issues' $r)) }
   Add-LoggedHours $issues; Add-Blocks $issues
+  # Notes this person wrote on the timesheet this week (TRK-47); each is also a comment on its issue
+  $notes = @(foreach ($r in (Invoke-Sql "SELECT Id, IssueId, WorkDate, Body, CreatedAt FROM dbo.Comments WHERE Kind = 'comment' AND AuthorId = @M AND WorkDate BETWEEN @A AND @B ORDER BY CreatedAt" $p)) {
+    [ordered]@{ id = $r['Id']; issueId = $r['IssueId']; date = $r['WorkDate']; body = $r['Body']; createdAt = $r['CreatedAt'] } })
   [ordered]@{
-    weekStart = $Monday.ToString('yyyy-MM-dd'); memberId = $MemberId
+    weekStart = $Monday.ToString('yyyy-MM-dd'); memberId = $MemberId; notes = $notes
     days = @(0..6 | ForEach-Object { $d = $Monday.AddDays($_).ToString('yyyy-MM-dd'); [ordered]@{ date = $d; leave = ($leave -contains $d) } })
     entries = $entries; issues = $issues; week = (Get-WeekState $MemberId $Monday)
     total = [double](Get-Sum $entries 'hours')
@@ -665,7 +668,8 @@ function Invoke-Timesheet([string]$Method, [string]$Action, $qs, $b, $User) {
     return New-Result 200 (Get-Timesheet $member $monday)
   }
   if ($Method -ne 'POST') { return New-Result 405 @{ error = 'Method not allowed' } }
-  if ($User.role -notin 'admin', 'member') { return New-Result 403 @{ error = 'Viewers can look but not make changes. Ask an admin for Member access.' } }
+  # Everyone keeps their own timesheet, viewers included (TRK-47); only approving is admin-only
+  if ($User.role -notin 'admin', 'member', 'viewer') { return New-Result 403 @{ error = "You don't have permission to do that. Ask an admin." } }
 
   switch ($Action) {
     { $_ -in 'hours', 'leave' } {
@@ -1407,21 +1411,22 @@ function Invoke-Auth($ctx, [string]$action, $user) {
 
 # ---------- permissions (TRK-24) ----------
 # Admin: everything. Member: issues, projects (no delete), own comments; read-only members/labels/settings.
-# Viewer (TRK-35): can look at everything, can't change anything.
+# Viewer (TRK-35): can look at everything; since TRK-47 can also comment (own comments only)
+# and keep their own timesheet, but can't change issues, projects or anything else.
 # Returns an error message when not allowed, $null when allowed.
 function Test-Permission($user, [string]$Method, [string]$col, $cur) {
   if ($user.role -eq 'admin' -or $Method -eq 'GET') { return $null }
-  if ($user.role -ne 'member') { return 'Viewers can look but not make changes. Ask an admin for Member access.' }
-  $no = "You don't have permission to do that. Ask an admin."
+  if ($user.role -notin 'member', 'viewer') { return "You don't have permission to do that. Ask an admin." }
+  if ($col -eq 'comments') {
+    if ($Method -eq 'POST') { return $null }
+    if ($cur -and $cur['authorId'] -eq $user.id -and $cur['kind'] -eq 'comment') { return $null }
+    return 'You can only change your own comments.'
+  }
+  if ($user.role -eq 'viewer') { return 'Viewers can comment and log their own time, but not make other changes. Ask an admin for Member access.' }
   switch ($col) {
     'issues'   { return $null }
     'projects' { if ($Method -eq 'DELETE') { return 'Only admins can delete projects.' }; return $null }
-    'comments' {
-      if ($Method -eq 'POST') { return $null }
-      if ($cur -and $cur['authorId'] -eq $user.id -and $cur['kind'] -eq 'comment') { return $null }
-      return 'You can only change your own comments.'
-    }
-    default    { return $no }   # members, labels
+    default    { return "You don't have permission to do that. Ask an admin." }   # members, labels
   }
 }
 
@@ -1550,6 +1555,15 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
     if ($col -eq 'comments') {
       $item['kind'] = 'comment'                          # activity entries are only written by the server
       $item['authorId'] = $User.id
+      foreach ($k in 'field', 'from', 'to') { $item.Remove($k) }
+      if ([string]::IsNullOrWhiteSpace([string]$item['body'])) { return New-Result 400 @{ error = 'Write something first.' } }
+      if (-not (Get-Item 'issues' ([string]$item['issueId']))) { return New-Result 400 @{ error = 'Issue not found.' } }
+      if ($item.Contains('workDate') -and $null -ne $item['workDate']) {
+        # A note written on the timesheet for that day (TRK-47)
+        $wd = Read-Date $item['workDate']
+        if (-not $wd) { return New-Result 400 @{ error = 'Date must look like 2026-12-14.' } }
+        $item['workDate'] = $wd.ToString('yyyy-MM-dd')
+      }
     }
     if ($col -in @('members', 'labels', 'projects') -and [string]::IsNullOrWhiteSpace([string]$item['name'])) {
       return New-Result 400 @{ error = 'Name is required' }
@@ -1590,7 +1604,7 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
       return New-Result 400 @{ error = 'Title is required' }
     }
     if ($col -eq 'issues') { $err = Test-Estimate $b; if ($err) { return New-Result 400 @{ error = $err } } }
-    foreach ($k in 'creatorId', 'authorId', 'kind', 'issueId', 'logged', 'blockedBy', 'blocks', 'blocked') { $b.Remove($k) }   # who wrote it / where it lives never changes
+    foreach ($k in 'creatorId', 'authorId', 'kind', 'issueId', 'logged', 'blockedBy', 'blocks', 'blocked', 'workDate', 'field', 'from', 'to') { $b.Remove($k) }   # who wrote it / where it lives never changes
     if ($col -eq 'members') {
       $err = Test-MemberFields $b $cur
       if (-not $err -and $cur['id'] -eq $User.id -and (($b.Contains('role') -and $b['role'] -ne 'admin') -or ($b.Contains('active') -and -not $b['active']))) {

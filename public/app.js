@@ -50,13 +50,14 @@ const isOpen = (i) => i.status !== 'done' && i.status !== 'canceled';
 
 const me = () => S.user?.id ?? S.db.meta.currentUserId;   // the signed-in person (TRK-24)
 const isAdmin = () => S.user?.role === 'admin';
-const canEdit = () => S.user?.role === 'admin' || S.user?.role === 'member';   // Viewers (TRK-35) only look
+const canEdit = () => S.user?.role === 'admin' || S.user?.role === 'member';   // Viewers (TRK-35) only look...
+const canComment = () => !!S.user;   // ...but can comment and keep their own timesheet (TRK-47)
 const ROLE_NAMES = { admin: 'Admin', member: 'Member', viewer: 'Viewer' };
 const roleName = (r) => ROLE_NAMES[r] || 'Member';
 const roleOptions = (cur) => Object.entries(ROLE_NAMES).reverse().map(([v, n]) => `<option value="${v}" ${(cur || 'member') === v ? 'selected' : ''}>${n}</option>`).join('');
-const VIEW_ONLY ='You have view-only access. Ask an admin for Member access to make changes.';
+const VIEW_ONLY ='As a viewer you can comment and log your own time. Ask an admin for Member access to make other changes.';
 // Clicks a Viewer can't use (the server refuses them anyway)
-const EDIT_ACTS = new Set(['new-issue', 'create-issue', 'comment', 'delete-comment', 'delete-issue', 'new-project', 'edit-project', 'save-project', 'delete-project']);
+const EDIT_ACTS = new Set(['new-issue', 'create-issue', 'delete-issue', 'new-project', 'edit-project', 'save-project', 'delete-project']);
 // Issues are loaded a page at a time (TRK-22); every issue the app has seen is kept here by id.
 const issueCache = new Map();
 const remember = (list) => { for (const i of list || []) issueCache.set(i.id, i); return list; };
@@ -91,6 +92,7 @@ const I = {
   chart: svg('<path d="M2.5 13.5h11"/><path d="M4.5 11V7.5M8 11V4M11.5 11V8.5"/>'),
   check: svg('<path d="M3.5 8.5l3 3 6-7"/>', 14),
   x: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
+  note: svg('<path d="M3 4.5A1.5 1.5 0 014.5 3h7A1.5 1.5 0 0113 4.5v5a1.5 1.5 0 01-1.5 1.5H7l-3 2.5V11h.5"/><path d="M5.5 6h5M5.5 8h3"/>', 14),
   lock: svg('<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>'),
   list: svg('<path d="M3 4.5h10M3 8h10M3 11.5h10"/>', 14),
   board: svg('<rect x="2.5" y="3" width="3" height="10" rx="1"/><rect x="6.5" y="3" width="3" height="7" rx="1"/><rect x="10.5" y="3" width="3" height="5" rx="1"/>', 14),
@@ -739,7 +741,6 @@ function issuePage(key) {
           <div class="feed-item">${avatar(iss.creatorId, 'xs')}<span><b>${esc(member(iss.creatorId)?.name || 'Someone')}</b> created the issue</span><span class="when">${relTime(iss.createdAt)}</span></div>
           ${feed.map(feedItem).join('')}
         </div>
-        ${ro ? '<p class="view-only-note">You have view-only access, so you can read comments but not add them.</p>' : ''}
         <div class="composer">${avatar(me(), 'sm')}
           <div class="comment-box"><textarea id="f-comment" placeholder="Leave a comment…"></textarea>
             <div class="comment-actions"><span class="hint" style="margin-right:auto">Ctrl+Enter to send</span><button class="btn primary sm" data-act="comment" data-id="${iss.id}">Comment</button></div></div>
@@ -765,8 +766,9 @@ function activityText(c) {
 function feedItem(c) {
   const who = esc(member(c.authorId)?.name || 'Someone');
   if (c.kind === 'activity') return `<div class="feed-item">${avatar(c.authorId, 'xs')}<span><b>${who}</b> ${activityText(c)}</span><span class="when">${relTime(c.createdAt)}</span></div>`;
-  return `<div class="comment"><div class="comment-head">${avatar(c.authorId, 'xs')}<b>${who}</b><span class="when">${relTime(c.createdAt)}</span>
-    ${(c.authorId === me() && canEdit()) || isAdmin() ? `<button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button>` : ''}</div>
+  const tsTag = c.workDate ? `<span class="tag ts-tag" title="Written on the timesheet">${I.clock}Timesheet note for ${esc(fmtDay(c.workDate))}</span>` : '';
+  return `<div class="comment"><div class="comment-head">${avatar(c.authorId, 'xs')}<b>${who}</b>${tsTag}<span class="when">${relTime(c.createdAt)}</span>
+    ${(c.authorId === me() && canComment()) || isAdmin() ? `<button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button>` : ''}</div>
     <div class="comment-body">${esc(c.body).replace(/\n/g, '<br>')}</div></div>`;
 }
 /** Logged hours (everyone's timesheets) against the estimate, with a small bar (TRK-39). */
@@ -1010,7 +1012,7 @@ function recapPage(weekArg) {
   if (own && week === thisWeek && d?.ready) store(recapSeenKey(week), '1');
   const who = member(memberId);
   const pickWho = isAdmin()
-    ? `<select class="ts-who" id="recap-member" title="Whose week">${people().filter((m) => m.role !== 'viewer' || m.id === memberId).map((m) => `<option value="${m.id}" ${m.id === memberId ? 'selected' : ''}>${esc(m.name)}${m.id === me() ? ' (you)' : ''}</option>`).join('')}</select>` : '';
+    ? `<select class="ts-who" id="recap-member" title="Whose week">${people().map((m) => `<option value="${m.id}" ${m.id === memberId ? 'selected' : ''}>${esc(m.name)}${m.id === me() ? ' (you)' : ''}</option>`).join('')}</select>` : '';
   const head = `
   <header class="page-head"><div class="page-head-row">${navToggle()}
     <div><h1 class="page-title hero">${own ? 'Your week' : esc(who?.name || 'Someone') + "'s week"} in Ticker</h1><p class="page-sub">${weekLabel(week)}</p></div>
@@ -1170,7 +1172,8 @@ function parseHours(text) {
   const n = hm ? +hm[1] + +hm[2] / 60 : Number(s);
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
 }
-const canLogTime = () => canEdit();
+const canLogTime = () => canComment();   // everyone keeps their own timesheet, viewers too (TRK-47)
+const fmtDay = (s) => parseYmd(s).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 function timesheetPage(weekArg) {
   const week = mondayOf(weekArg && /^\d{4}-\d{2}-\d{2}$/.test(weekArg) ? weekArg : null);
   const memberId = isAdmin() && S.tsMember ? S.tsMember : me();
@@ -1186,7 +1189,7 @@ function timesheetPage(weekArg) {
   const thisWeek = mondayOf(null);
   const who = member(memberId);
   const pickWho = isAdmin()
-    ? `<select class="ts-who" id="ts-member" title="Whose timesheet">${people().filter((m) => m.role !== 'viewer' || m.id === memberId).map((m) => `<option value="${m.id}" ${m.id === memberId ? 'selected' : ''}>${esc(m.name)}${m.id === me() ? ' (you)' : ''}</option>`).join('')}</select>` : '';
+    ? `<select class="ts-who" id="ts-member" title="Whose timesheet">${people().map((m) => `<option value="${m.id}" ${m.id === memberId ? 'selected' : ''}>${esc(m.name)}${m.id === me() ? ' (you)' : ''}</option>`).join('')}</select>` : '';
   const head = `
   <header class="page-head"><div class="page-head-row">${navToggle()}
     <div><h1 class="page-title">Timesheet</h1><p class="page-sub">${own ? 'Your' : esc(who?.name || 'Someone') + "'s"} week: ${weekLabel(week)}${d ? ` · <b>${fmtH(d.total)} h</b> logged` : ''}</p></div>
@@ -1215,7 +1218,6 @@ function timesheetPage(weekArg) {
   if (week !== thisWeek) banner.push(`<div class="ts-note">You're looking at ${week < thisWeek ? 'a past' : 'a future'} week. <a href="#/timesheet" data-act="ts-week" data-week="${thisWeek}">Back to this week</a></div>`);
   if (w?.status === 'approved') banner.push(`<div class="ts-note ok">${I.check} Approved by ${esc(member(w.approvedBy)?.name || 'an admin')} ${relTime(w.approvedAt)}. The hours are locked${isAdmin() ? '' : '; ask an admin if something needs changing'}.</div>`);
   else if (w?.status === 'submitted') banner.push(`<div class="ts-note warn">Submitted ${relTime(w.submittedAt)}, waiting for an admin to approve it.${own ? ' Withdraw it if you need to change something.' : ''}</div>`);
-  if (!canLogTime()) banner.push(`<div class="ts-note">You have view-only access, so you can't log time.</div>`);
   if (sugLeft.length) {
     const sh = sugLeft.reduce((s, x) => s + x.hours, 0), days = new Set(sugLeft.map((x) => x.date)).size;
     banner.push(`<div class="ts-note suggest">${I.spark}<span>Suggested <b>${fmtH(sh)} h</b> over ${days} day${days === 1 ? '' : 's'} from what you did in Ticker, shown faintly below. Hover a cell to see why. Type over any you want to change, then accept the rest.</span>
@@ -1244,8 +1246,14 @@ function timesheetPage(weekArg) {
     return `<th class="${we ? 'we' : ''} ${x.leave ? 'leave' : ''} ${x.date === today ? 'today' : ''}"><div class="ts-dow">${dt.toLocaleDateString(undefined, { weekday: 'short' })}</div><div class="ts-dom">${dt.getDate()}</div>
       ${we ? '' : `<label class="ts-leave" title="Mark ${dt.toLocaleDateString(undefined, { weekday: 'long' })} as leave"><input type="checkbox" data-ts-leave="${x.date}" ${x.leave ? 'checked' : ''} ${locked ? 'disabled' : ''}>Leave</label>`}</th>`;
   }).join('');
+  const noteCount = (id) => (d.notes || []).filter((n) => n.issueId === id).length;
+  const noteBtn = (i) => {
+    const n = noteCount(i.id);
+    if (!n && !own) return '';
+    return `<button class="ib sm ts-note-btn ${n ? 'has' : ''}" data-act="ts-notes" data-issue="${i.id}" title="${n ? `${n} note${n === 1 ? '' : 's'} this week` : 'Add a note'}: posted as a comment on ${esc(issueKey(i))}" aria-label="Notes on ${esc(issueKey(i))}">${I.note}${n ? `<span>${n}</span>` : ''}</button>`;
+  };
   const body = rows.map((i, r) => `<tr>
-      <td class="ts-issue"><a href="#/issue/${issueKey(i)}"><span class="ts-key">${issueKey(i)}</span>${statusIcon(i.status)}<span class="ts-title">${esc(i.title)}</span></a>
+      <td class="ts-issue"><div class="ts-issue-top"><a href="#/issue/${issueKey(i)}"><span class="ts-key">${issueKey(i)}</span>${statusIcon(i.status)}<span class="ts-title">${esc(i.title)}</span></a>${noteBtn(i)}</div>
         <div class="ts-sub">${projChip(i) || '<span class="muted">No project</span>'}${estChip(i)}${i.assigneeId && i.assigneeId !== memberId ? ` <span class="muted">· ${esc(member(i.assigneeId)?.name || '')}</span>` : ''}</div></td>
       ${d.days.map((x, k) => {
         const h = hours[i.id]?.[x.date], s = sugAt[i.id]?.[x.date];
@@ -1295,6 +1303,39 @@ async function saveTsCell(input) {
   } catch (e) {
     input.value = prev; toast('Error: ' + e.message, true);
   } finally { input.classList.remove('saving'); }
+}
+/** Notes on one timesheet row (TRK-47): this week's notes, and a box to add one for a day.
+ *  Each note is saved as a comment on the issue, so it shows up there too. */
+function openTsNotes(issueId) {
+  const d = V.data, i = byId('issues', issueId); if (!d || !i) return;
+  const own = d.memberId === me();
+  const list = (d.notes || []).filter((n) => n.issueId === issueId);
+  const today = ymd(new Date());
+  const withHours = d.entries.filter((e) => e.issueId === issueId).map((e) => e.date).sort();
+  const pick = d.days.some((x) => x.date === today) ? today : (withHours.at(-1) || d.weekStart);
+  const hoursOn = (date) => d.entries.find((e) => e.issueId === issueId && e.date === date)?.hours;
+  openModal(`
+    <div class="modal-head"><span class="crumb-chip">${esc(issueKey(i))}</span><span class="tsn-title">${esc(i.title)}</span><span class="spacer"></span><button class="ib" data-act="close-modal" title="Close (Esc)">${I.x}</button></div>
+    <div class="tsn-list">${list.length ? list.map((n) => `<div class="tsn-item"><div class="tsn-meta"><b>${esc(fmtDay(n.date))}</b>${hoursOn(n.date) ? ` · ${fmtH(hoursOn(n.date))} h` : ''}<span class="muted"> · ${relTime(n.createdAt)}</span></div><div class="tsn-body">${esc(n.body).replace(/\n/g, '<br>')}</div></div>`).join('')
+      : `<p class="muted tsn-empty">No notes on this issue ${own ? 'from you ' : ''}this week.</p>`}</div>
+    ${own ? `<div class="tsn-form">
+      <label class="tsn-day">Day <select id="tsn-day">${d.days.map((x) => `<option value="${x.date}" ${x.date === pick ? 'selected' : ''}>${esc(fmtDay(x.date))}${hoursOn(x.date) ? ` (${fmtH(hoursOn(x.date))} h)` : ''}</option>`).join('')}</select></label>
+      <textarea id="tsn-body" placeholder="What did you work on? This is posted as a comment on ${esc(issueKey(i))}."></textarea>
+    </div>
+    <div class="modal-foot"><span class="hint">Ctrl+Enter to post</span><span class="spacer"></span>
+      <button class="btn ghost" data-act="close-modal">Close</button><button class="btn primary" data-act="ts-note-save" data-issue="${i.id}">Post note</button></div>` : ''}`, 'modal-tsn');
+  $('#tsn-body')?.focus();
+}
+async function saveTsNote(issueId) {
+  const ta = $('#tsn-body'), body = ta?.value.trim(), date = $('#tsn-day')?.value;
+  if (!body) { ta?.focus(); return; }
+  const i = byId('issues', issueId);
+  try {
+    await api.create('comments', { issueId, body, workDate: date });
+  } catch (e) { toast('Error: ' + e.message, true); return; }
+  closeModal();
+  toast(`Note posted on ${i ? issueKey(i) : 'the issue'}`);
+  await refreshView(); render();
 }
 function updateTsTotals() {
   const d = V.data; if (!d) return;
@@ -1517,7 +1558,7 @@ function settingsPage() {
     <div class="filters" style="padding:8px 0 0;border:0"></div></header>
   <div class="settings">
     <section class="card"><h2>Your account</h2>
-      <p>Signed in as <b>${esc(S.user?.name || '')}</b> (<code>${esc(S.user?.username || '')}</code>) · ${roleName(S.user?.role)}${canEdit() ? '' : ' <span class="muted">(view only: ask an admin if you need to make changes)</span>'}</p>
+      <p>Signed in as <b>${esc(S.user?.name || '')}</b> (<code>${esc(S.user?.username || '')}</code>) · ${roleName(S.user?.role)}${canEdit() ? '' : ' <span class="muted">(you can comment and log your own time; ask an admin if you need to make other changes)</span>'}</p>
       <form class="form-row" id="pw-form" autocomplete="off">
         <label>Current password${pwInput('name="currentPassword" autocomplete="current-password" required')}</label>
         <label>New password${pwInput('name="newPassword" autocomplete="new-password" minlength="8" required')}</label>
@@ -1650,6 +1691,8 @@ const actions = {
   'ts-withdraw': (t) => tsAction('withdraw', { week: t.dataset.week }, 'Week withdrawn. You can change it again.'),
   'ts-approve': (t) => tsAction('approve', { memberId: t.dataset.member, week: t.dataset.week }, `Approved ${member(t.dataset.member)?.name || ''}'s week`),
   'ts-reopen': (t) => { if (confirm('Reopen this week? Its owner can change the hours again and will need to submit it again.')) tsAction('reopen', { memberId: t.dataset.member, week: t.dataset.week }, 'Week reopened'); },
+  'ts-notes': (t) => openTsNotes(t.dataset.issue),
+  'ts-note-save': (t) => saveTsNote(t.dataset.issue),
   'ts-add': async (t) => {
     const week = V.data?.weekStart; if (!week) return;
     let found;
@@ -1754,6 +1797,7 @@ document.addEventListener('keydown', (e) => {
     if (S.modal?.classList.contains('modal-issue')) { e.preventDefault(); createIssue(); }
     else if (S.modal?.classList.contains('modal-form')) { e.preventDefault(); $('[data-act="save-project"]')?.click(); }
     else if (tg.id === 'f-comment') { e.preventDefault(); $('[data-act="comment"]')?.click(); }
+    else if (tg.id === 'tsn-body') { e.preventDefault(); $('[data-act="ts-note-save"]')?.click(); }
     return;
   }
   if (tg.id === 'f-title' && e.key === 'Enter') { e.preventDefault(); tg.blur(); return; }
