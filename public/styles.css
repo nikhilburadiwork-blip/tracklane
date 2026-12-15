@@ -540,3 +540,29 @@ table.conflict tbody th { color: var(--muted); font-weight: 500; width: 90px; }
 .ts-note.suggest .btn { flex: none; }
 .ts-cell.suggested { border-style: dashed; border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .ts-cell.suggested::placeholder { color: var(--accent); opacity: .75; font-style: italic; }
+
+/* ---------- estimates (TRK-39) ---------- */
+.est-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.est-chip svg { width: 13px; height: 13px; }
+.est-chip.over, .est-over, .est-ratio.over, .est-note.over { color: var(--danger); }
+.est-prop { display: inline-flex; align-items: center; gap: 4px; }
+.prop-est { width: 64px; border: 1px solid transparent; background: none; height: 30px; padding: 0 8px; border-radius: 7px; color: var(--text); font: inherit; }
+.prop-est:hover:not(:disabled) { background: var(--hover); }
+.prop-est:focus { border-color: var(--accent); outline: none; background: var(--surface); }
+.est-logged { display: flex; flex-direction: column; gap: 4px; padding: 4px 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.est-bar { display: block; width: 100%; max-width: 160px; height: 4px; border-radius: 4px; background: var(--hover); overflow: hidden; }
+.est-bar i { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
+.est-bar.over i { background: var(--danger); }
+.est-note { font-size: 12px; color: var(--muted); }
+.est-pill input { width: 62px; border: 0; background: none; padding: 0; font: inherit; color: var(--text); outline: none; }
+.est-pill svg { width: 14px; height: 14px; flex: none; }
+.est-card { margin-top: 16px; }
+.est-card .card-head { display: flex; align-items: center; gap: 8px; }
+.est-sum { margin: 8px 0 0; font-size: 13.5px; color: var(--muted); }
+.est-sum b { color: var(--text); }
+.est-ratio { font-variant-numeric: tabular-nums; color: var(--muted); }
+.est-h3 { font-size: 13px; font-weight: 500; color: var(--muted); margin: 14px 0 6px; }
+.est-over-list { list-style: none; margin: 0; padding: 0; }
+.est-over-list li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.est-over-list a { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.est-over-list .mono { color: var(--muted); margin-right: 4px; }

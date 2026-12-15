@@ -35,7 +35,7 @@ $Root     = $PSScriptRoot
 $Public   = [IO.Path]::GetFullPath((Join-Path $Root 'public')) + [IO.Path]::DirectorySeparatorChar
 $SeedPath = Join-Path $Root 'seed.json'
 $Legacy   = Join-Path $Root 'data\db.json'
-$Tracked  = @('status', 'priority', 'assigneeId', 'projectId')   # issue fields that create activity entries
+$Tracked  = @('status', 'priority', 'assigneeId', 'projectId', 'estimate')   # issue fields that create activity entries
 $MetaKeys = @('workspace', 'teamKey', 'currentUserId')
 $EditableMeta = @('workspace', 'teamKey', 'allowSignup')           # what admins can change via PATCH /api/meta
 $MaxPendingSignups = 25                                            # sign-ups waiting for approval, in total...
@@ -54,7 +54,7 @@ $Schema = [ordered]@{
   members  = @{ Table = 'Members';  Cols = [ordered]@{ name = 'Name'; color = 'Color'; username = 'Username'; role = 'Role'; active = 'Active'; pending = 'ApprovalPending' } }
   labels   = @{ Table = 'Labels';   Cols = [ordered]@{ name = 'Name'; color = 'Color' } }
   projects = @{ Table = 'Projects'; Cols = [ordered]@{ name = 'Name'; description = 'Description'; status = 'Status'; leadId = 'LeadId'; targetDate = 'TargetDate'; color = 'Color' } }
-  issues   = @{ Table = 'Issues';   Cols = [ordered]@{ number = 'Number'; title = 'Title'; description = 'Description'; status = 'Status'; priority = 'Priority'; assigneeId = 'AssigneeId'; projectId = 'ProjectId'; dueDate = 'DueDate'; creatorId = 'CreatorId' } }
+  issues   = @{ Table = 'Issues';   Cols = [ordered]@{ number = 'Number'; title = 'Title'; description = 'Description'; status = 'Status'; priority = 'Priority'; assigneeId = 'AssigneeId'; projectId = 'ProjectId'; dueDate = 'DueDate'; creatorId = 'CreatorId'; estimate = 'EstimateHours' } }
   comments = @{ Table = 'Comments'; Cols = [ordered]@{ kind = 'Kind'; issueId = 'IssueId'; authorId = 'AuthorId'; body = 'Body'; field = 'Field'; from = 'FromValue'; to = 'ToValue' } }
 }
 
@@ -293,7 +293,11 @@ function ConvertTo-Item([string]$col, $row) {
   foreach ($k in $cols.Keys) { $o[$k] = $row[$cols[$k]] }
   $o['createdAt'] = $row['CreatedAt']
   $o['updatedAt'] = $row['UpdatedAt']
-  if ($col -eq 'issues') { $o['labelIds'] = @() }
+  if ($col -eq 'issues') {
+    $o['labelIds'] = @()
+    if ($null -ne $o['estimate']) { $o['estimate'] = [double]$o['estimate'] }   # TRK-39
+    $o['logged'] = 0.0
+  }
   if ($col -eq 'members') {
     # Only whether a password exists is shared, never the password data itself
     $o['active'] = [bool]$o['active']
@@ -322,6 +326,7 @@ function Get-Items([string]$col, [string]$id) {
       $x = $byId[$l['IssueId']]
       if ($x) { $x['labelIds'] = @($x['labelIds']) + $l['LabelId'] }
     }
+    Add-LoggedHours $items
   }
   return , $items
 }
@@ -397,6 +402,7 @@ WHERE i.Id IN (SELECT IssueId FROM dbo.TimeEntries WHERE MemberId = @M AND WorkD
    OR (i.AssigneeId = @M AND i.Status NOT IN ('done', 'canceled'))
 ORDER BY CASE i.Priority WHEN 0 THEN 5 ELSE i.Priority END, i.Number
 '@ $p)) { $issues.Add((ConvertTo-Item 'issues' $r)) }
+  Add-LoggedHours $issues
   [ordered]@{
     weekStart = $Monday.ToString('yyyy-MM-dd'); memberId = $MemberId
     days = @(0..6 | ForEach-Object { $d = $Monday.AddDays($_).ToString('yyyy-MM-dd'); [ordered]@{ date = $d; leave = ($leave -contains $d) } })
@@ -706,6 +712,54 @@ function Add-LabelIds($items) {
   }
 }
 
+# Hours logged on each issue by everyone, from timesheets (TRK-39), in one query.
+function Add-LoggedHours($items) {
+  if (-not $items.Count) { return }
+  $p = @{}; $by = @{}
+  foreach ($it in $items) { $by[$it['id']] = $it }
+  $in = Add-InList $p 'i' @($by.Keys)
+  foreach ($r in (Invoke-Sql "SELECT IssueId, SUM(Hours) AS h FROM dbo.TimeEntries WHERE IssueId IN ($in) GROUP BY IssueId" $p)) {
+    $by[$r['IssueId']]['logged'] = [double]$r['h']
+  }
+}
+# Estimate in hours: empty means none; otherwise more than 0 and at most 9999. Returns an error or $null.
+function Test-Estimate($fields) {
+  if (-not $fields.Contains('estimate')) { return $null }
+  $v = $fields['estimate']
+  if ($null -eq $v -or "$v".Trim() -eq '') { $fields['estimate'] = $null; return $null }
+  $h = 0.0
+  if (-not [double]::TryParse("$v", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$h) -or $h -le 0 -or $h -gt 9999) {
+    return 'Estimate must be a number of hours, more than 0.'
+  }
+  $fields['estimate'] = [Math]::Round($h, 2)
+  return $null
+}
+# Done issues with an estimate, estimate vs actual, grouped by label or project (TRK-39).
+function Get-EstimateReport([string]$By) {
+  if ($By -notin 'label', 'project') { $By = 'project' }
+  $done = @'
+SELECT i.Id, i.Number, i.Title, i.ProjectId, i.EstimateHours AS est, ISNULL(t.h, 0) AS actual
+FROM dbo.Issues i LEFT JOIN (SELECT IssueId, SUM(Hours) AS h FROM dbo.TimeEntries GROUP BY IssueId) t ON t.IssueId = i.Id
+WHERE i.Status = 'done' AND i.EstimateHours IS NOT NULL
+'@
+  $issues = @(foreach ($r in (Invoke-Sql $done)) { [ordered]@{ id = $r['Id']; number = $r['Number']; title = $r['Title']; projectId = $r['ProjectId']; estimate = [double]$r['est']; actual = [double]$r['actual'] } })
+  $groups = [ordered]@{}
+  if ($By -eq 'project') { foreach ($i in $issues) { $k = [string]$i.projectId; if (-not $groups.Contains($k)) { $groups[$k] = [System.Collections.Generic.List[object]]::new() }; $groups[$k].Add($i) } }
+  else {
+    $labels = @{}; foreach ($r in (Invoke-Sql "SELECT il.IssueId, il.LabelId FROM dbo.IssueLabels il JOIN dbo.Issues i ON i.Id = il.IssueId WHERE i.Status = 'done' AND i.EstimateHours IS NOT NULL")) { if (-not $labels.ContainsKey($r['IssueId'])) { $labels[$r['IssueId']] = [System.Collections.Generic.List[object]]::new() }; $labels[$r['IssueId']].Add($r['LabelId']) }
+    foreach ($i in $issues) { foreach ($k in @($(if ($labels[$i.id]) { $labels[$i.id] } else { '' }))) { $k = [string]$k; if (-not $groups.Contains($k)) { $groups[$k] = [System.Collections.Generic.List[object]]::new() }; $groups[$k].Add($i) } }
+  }
+  $rows = @(@(foreach ($k in $groups.Keys) {
+    $e = Get-Sum $groups[$k] 'estimate'; $a = Get-Sum $groups[$k] 'actual'
+    [ordered]@{ key = $(if ($k) { $k } else { $null }); issues = $groups[$k].Count; estimate = $e; actual = $a; ratio = $(if ($e) { [Math]::Round($a / $e, 2) } else { $null }) }
+  }) | Sort-Object { -$_.actual })
+  [ordered]@{
+    by = $By; rows = $rows; issues = $issues.Count
+    estimate = (Get-Sum $issues 'estimate'); actual = (Get-Sum $issues 'actual')
+    overruns = @($issues | Where-Object { $_.actual -gt $_.estimate } | Sort-Object { $_.estimate - $_.actual } | Select-Object -First 5)
+  }
+}
+
 # One page of issues: @{ items; total; offset; limit; counts (per group, for the whole result) }.
 function Find-Issues($f, [string]$GroupBy = 'none', [string]$Sort = 'priority', [int]$Offset = 0, [int]$Limit = $PageSize) {
   if (-not $GroupOrderSql.ContainsKey($GroupBy)) { $GroupBy = 'none' }
@@ -718,6 +772,7 @@ function Find-Issues($f, [string]$GroupBy = 'none', [string]$Sort = 'priority', 
   $items = [System.Collections.Generic.List[object]]::new()
   foreach ($r in (Invoke-Sql "SELECT i.* FROM $IssueFrom$where ORDER BY $order OFFSET @off ROWS FETCH NEXT @lim ROWS ONLY" $p)) { $items.Add((ConvertTo-Item 'issues' $r)) }
   Add-LabelIds $items
+  Add-LoggedHours $items
   $res = [ordered]@{ items = $items; total = 0; offset = $Offset; limit = $Limit; counts = [ordered]@{} }
   if ($GroupBy -eq 'none') { $res.total = [int](Invoke-Sql "SELECT COUNT(*) FROM $IssueFrom$where" $p -Scalar) }
   else {
@@ -751,8 +806,12 @@ function Get-Workspace {
   $s = [ordered]@{ meta = (Get-Meta) }
   foreach ($col in 'members', 'labels', 'projects') { $s[$col] = Get-Items $col }
   $st = [ordered]@{ projects = [ordered]@{}; memberOpen = [ordered]@{}; labelUse = [ordered]@{} }
-  foreach ($r in (Invoke-Sql "SELECT ProjectId AS k, SUM(CASE WHEN Status <> 'canceled' THEN 1 ELSE 0 END) AS total, SUM(CASE WHEN Status = 'done' THEN 1 ELSE 0 END) AS done FROM dbo.Issues WHERE ProjectId IS NOT NULL GROUP BY ProjectId")) {
-    $st.projects[$r['k']] = @{ total = [int]$r['total']; done = [int]$r['done'] }
+  foreach ($r in (Invoke-Sql "SELECT ProjectId AS k, SUM(CASE WHEN Status <> 'canceled' THEN 1 ELSE 0 END) AS total, SUM(CASE WHEN Status = 'done' THEN 1 ELSE 0 END) AS done, SUM(CASE WHEN Status <> 'canceled' THEN EstimateHours END) AS est FROM dbo.Issues WHERE ProjectId IS NOT NULL GROUP BY ProjectId")) {
+    $st.projects[$r['k']] = @{ total = [int]$r['total']; done = [int]$r['done']; estimate = [double]$r['est']; logged = 0.0 }
+  }
+  # Hours logged per project (TRK-39)
+  foreach ($r in (Invoke-Sql 'SELECT i.ProjectId AS k, SUM(t.Hours) AS h FROM dbo.TimeEntries t JOIN dbo.Issues i ON i.Id = t.IssueId WHERE i.ProjectId IS NOT NULL GROUP BY i.ProjectId')) {
+    if ($st.projects.Contains($r['k'])) { $st.projects[$r['k']].logged = [double]$r['h'] }
   }
   foreach ($r in (Invoke-Sql "SELECT AssigneeId AS k, COUNT(*) AS n FROM dbo.Issues WHERE AssigneeId IS NOT NULL AND Status NOT IN ('done', 'canceled') GROUP BY AssigneeId")) {
     $st.memberOpen[$r['k']] = [int]$r['n']
@@ -1167,6 +1226,7 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
       if (-not $item['status']) { $item['status'] = 'todo' }
       if ($null -eq $item['priority']) { $item['priority'] = 0 }
       $item['creatorId'] = $User.id                       # always the signed-in person
+      $err = Test-Estimate $item; if ($err) { return New-Result 400 @{ error = $err } }
     }
     if ($col -eq 'comments') {
       $item['kind'] = 'comment'                          # activity entries are only written by the server
@@ -1210,7 +1270,8 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
     if ($col -eq 'issues' -and $b.Contains('title') -and [string]::IsNullOrWhiteSpace([string]$b['title'])) {
       return New-Result 400 @{ error = 'Title is required' }
     }
-    foreach ($k in 'creatorId', 'authorId', 'kind', 'issueId') { $b.Remove($k) }   # who wrote it / where it lives never changes
+    if ($col -eq 'issues') { $err = Test-Estimate $b; if ($err) { return New-Result 400 @{ error = $err } } }
+    foreach ($k in 'creatorId', 'authorId', 'kind', 'issueId', 'logged') { $b.Remove($k) }   # who wrote it / where it lives never changes
     if ($col -eq 'members') {
       $err = Test-MemberFields $b $cur
       if (-not $err -and $cur['id'] -eq $User.id -and (($b.Contains('role') -and $b['role'] -ne 'admin') -or ($b.Contains('active') -and -not $b['active']))) {
@@ -1297,6 +1358,7 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
 #   POST   /api/timesheet/{hours|leave|fill|submit|withdraw}   change your own week
 #   POST   /api/timesheet/{approve|reopen}                 admin
 #   GET    /api/hours            hours report: ?from=&to=&by=project|member|issue
+#   GET    /api/estimates        done issues with an estimate, estimate vs actual: ?by=project|label
 #   GET    /api/{collection}
 #   POST   /api/{collection}
 #   GET    /api/{collection}/{id}
@@ -1394,6 +1456,9 @@ function Invoke-Api($ctx, [string[]]$parts) {
     if (-not $from -or -not $to -or $to -lt $from) { return Send-Json $ctx 400 @{ error = 'Give from and to dates like 2026-12-01, with to on or after from.' } }
     if (($to - $from).TotalDays -gt 400) { return Send-Json $ctx 400 @{ error = 'Choose a range of about a year or less.' } }
     return Send-Json $ctx 200 (Get-HoursReport $from $to ([string]$req.QueryString['by']))
+  }
+  if ($parts[1] -eq 'estimates' -and $parts.Count -eq 2 -and $method -eq 'GET') {
+    return Send-Json $ctx 200 (Get-EstimateReport ([string]$req.QueryString['by']))
   }
   if ($parts.Count -gt 3) { return Send-Json $ctx 404 @{ error = 'Not found' } }
 

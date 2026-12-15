@@ -22,7 +22,7 @@ const S = {
   collapsed: {},
   tsMember: null,      // admin looking at someone else's timesheet (TRK-37)
   tsExtra: {},         // week -> issue ids added by hand to the timesheet
-  hours: { range: load('tl-hours-range', 'this-month'), by: load('tl-hours-by', 'project'), from: null, to: null },
+  hours: { range: load('tl-hours-range', 'this-month'), by: load('tl-hours-by', 'project'), estBy: load('tl-est-by', 'project'), from: null, to: null },
   ctx: { base: () => true, defaults: {} },
   listKey: null,
   menu: null, overlay: null, modal: null, draft: null, pal: null,
@@ -207,7 +207,7 @@ function saveWithConflictCheck(col, id, data) {
 }
 function replaceLocal(col, item) { const cur = byId(col, item.id); if (cur) Object.assign(cur, item); }
 
-const FIELD_NAMES = { title: 'Title', description: 'Description', status: 'Status', priority: 'Priority', assigneeId: 'Assignee', projectId: 'Project', dueDate: 'Due date', labelIds: 'Labels', name: 'Name', body: 'Text', color: 'Colour' };
+const FIELD_NAMES = { estimate: 'Estimate (h)', title: 'Title', description: 'Description', status: 'Status', priority: 'Priority', assigneeId: 'Assignee', projectId: 'Project', dueDate: 'Due date', labelIds: 'Labels', name: 'Name', body: 'Text', color: 'Colour' };
 function showValue(k, v) {
   if (v == null || v === '' || (Array.isArray(v) && !v.length)) return '<span class="muted">(empty)</span>';
   if (k === 'status') return esc(STATUS_MAP[v]?.name || v);
@@ -435,6 +435,15 @@ function sidebar(r) {
 const labelsHtml = (i) => (i.labelIds || []).map((id) => { const l = byId('labels', id); return l ? `<span class="lbl"><i style="background:${esc(l.color)}"></i>${esc(l.name)}</span>` : ''; }).join('');
 const projChip = (i) => { const p = byId('projects', i.projectId); return p ? `<span class="proj-chip">${dot(p.color)}${esc(p.name)}</span>` : ''; };
 const dueChip = (i) => (i.dueDate ? `<span class="due ${isOverdue(i.dueDate) && isOpen(i) ? 'overdue' : ''}" title="Due date">${I.cal}${fmtDue(i.dueDate)}</span>` : '');
+/** Hours logged vs estimate (TRK-39): "4.5/6 h", red once it runs over. Nothing when there's neither. */
+function estChip(i) {
+  const e = i.estimate, l = i.logged || 0;
+  if (!e && !l) return '';
+  const over = !!e && l > e;
+  const tip = !e ? `${fmtH(l)} h logged, no estimate`
+    : over ? `${fmtH(l)} h logged: ${fmtH(l - e)} h over the ${fmtH(e)} h estimate` : `${fmtH(l)} of ${fmtH(e)} h estimated`;
+  return `<span class="est-chip ${over ? 'over' : ''}" title="${tip}">${I.clock}${e ? `${fmtH(l)}/${fmtH(e)} h` : `${fmtH(l)} h`}</span>`;
+}
 const pstatusChip = (s) => { const x = PSTATUS_MAP[s] || PSTATUS[0]; return `<span class="pstatus"><i style="background:${x.color}"></i>${x.name}</span>`; };
 function projStats(pid) {
   const { total = 0, done = 0 } = S.db.stats.projects[pid] || {};
@@ -448,7 +457,7 @@ function issueRow(i, compact = false) {
     <button class="ib sm" data-menu="status" data-id="${i.id}" title="Status: ${STATUS_MAP[i.status]?.name}">${statusIcon(i.status)}</button>
     <span class="row-title">${esc(i.title)}</span>
     <span class="row-meta">
-      ${compact ? dueChip(i) : `${labelsHtml(i)}${projChip(i)}${dueChip(i)}<span class="date">${shortDate(i.createdAt)}</span>`}
+      ${compact ? estChip(i) + dueChip(i) : `${labelsHtml(i)}${projChip(i)}${estChip(i)}${dueChip(i)}<span class="date">${shortDate(i.createdAt)}</span>`}
       <button class="ib sm" data-menu="assignee" data-id="${i.id}" title="Assignee">${avatar(i.assigneeId)}</button>
     </span>
   </div>`;
@@ -634,7 +643,7 @@ function cardHtml(i) {
     <div class="ci-top"><span class="key">${issueKey(i)}</span><span class="spacer"></span>
       <button class="ib sm" data-menu="assignee" data-id="${i.id}">${avatar(i.assigneeId, 'xs')}</button></div>
     <div class="ci-title">${statusIcon(i.status)}<span>${esc(i.title)}</span></div>
-    <div class="ci-meta"><button class="ib sm" data-menu="priority" data-id="${i.id}" title="Priority">${prioIcon(i.priority)}</button>${labelsHtml(i)}${dueChip(i)}</div>
+    <div class="ci-meta"><button class="ib sm" data-menu="priority" data-id="${i.id}" title="Priority">${prioIcon(i.priority)}</button>${labelsHtml(i)}${estChip(i)}${dueChip(i)}</div>
   </div>`;
 }
 function refreshIssues(withFilters = true) {
@@ -699,8 +708,9 @@ function activityText(c) {
   const names = {
     status: (v) => STATUS_MAP[v]?.name, priority: (v) => PRIO_MAP[v]?.name,
     assigneeId: (v) => (v ? member(v)?.name : 'Unassigned'), projectId: (v) => (v ? byId('projects', v)?.name : 'No project'),
+    estimate: (v) => (v ? `${v} h` : 'no estimate'),
   };
-  const label = { status: 'status', priority: 'priority', assigneeId: 'assignee', projectId: 'project' }[c.field] || c.field;
+  const label = { status: 'status', priority: 'priority', assigneeId: 'assignee', projectId: 'project', estimate: 'estimate' }[c.field] || c.field;
   const n = names[c.field] || ((v) => v);
   return `changed ${label} from <b>${esc(n(c.from) || 'none')}</b> to <b>${esc(n(c.to) || 'none')}</b>`;
 }
@@ -710,6 +720,15 @@ function feedItem(c) {
   return `<div class="comment"><div class="comment-head">${avatar(c.authorId, 'xs')}<b>${who}</b><span class="when">${relTime(c.createdAt)}</span>
     ${(c.authorId === me() && canEdit()) || isAdmin() ? `<button class="ib sm" data-act="delete-comment" data-id="${c.id}" title="Delete comment">${I.trash}</button>` : ''}</div>
     <div class="comment-body">${esc(c.body).replace(/\n/g, '<br>')}</div></div>`;
+}
+/** Logged hours (everyone's timesheets) against the estimate, with a small bar (TRK-39). */
+function loggedHtml(i) {
+  const e = i.estimate, l = i.logged || 0;
+  if (!e) return `<span class="est-logged">${fmtH(l)} h<span class="muted">${l ? ' from timesheets' : ', none yet'}</span></span>`;
+  const over = l > e, pct = Math.min(100, (l * 100) / e);
+  return `<div class="est-logged"><span>${fmtH(l)} of ${fmtH(e)} h</span>
+    <span class="est-bar ${over ? 'over' : ''}"><i style="width:${pct}%"></i></span>
+    <span class="est-note ${over ? 'over' : ''}">${over ? `${fmtH(l - e)} h over the estimate` : `${fmtH(e - l)} h left`}</span></div>`;
 }
 function propsPanel(i) {
   const p = byId('projects', i.projectId);
@@ -721,6 +740,8 @@ function propsPanel(i) {
     ${prop('Labels', `<div class="prop-labels">${labelsHtml(i)}<button class="prop-btn add" data-menu="labels" data-id="${i.id}">${I.plus}${(i.labelIds || []).length ? '' : 'Add label'}</button></div>`)}
     ${prop('Project', `<button class="prop-btn" data-menu="project" data-id="${i.id}">${p ? dot(p.color) : I.projects} ${esc(p?.name || 'No project')}</button>`)}
     ${prop('Due date', `<input type="date" class="prop-date" data-id="${i.id}" value="${esc(i.dueDate || '')}" ${canEdit() ? '' : 'disabled'}>`)}
+    ${prop('Estimate', `<span class="est-prop"><input class="prop-est" inputmode="decimal" autocomplete="off" data-id="${i.id}" value="${i.estimate ? fmtH(i.estimate) : ''}" placeholder="${canEdit() ? 'Add' : 'None'}" aria-label="Estimate in hours" ${canEdit() ? '' : 'disabled'}><span class="muted">hours</span></span>`)}
+    ${prop('Logged', loggedHtml(i))}
   </div>
   <div class="side-meta">Created ${relTime(i.createdAt)} by ${esc(member(i.creatorId)?.name || 'someone')}<br>Updated ${relTime(i.updatedAt)}</div>`;
 }
@@ -818,13 +839,17 @@ function draftProps() {
     <button class="pill" data-menu="assignee" data-id="draft">${avatar(d.assigneeId, 'xs')} ${d.assigneeId ? esc(member(d.assigneeId)?.name) : 'Assignee'}</button>
     <button class="pill" data-menu="project" data-id="draft">${p ? dot(p.color) : I.projects} ${p ? esc(p.name) : 'Project'}</button>
     <button class="pill" data-menu="labels" data-id="draft">${I.tag} ${d.labelIds.length ? d.labelIds.map((id) => esc(byId('labels', id)?.name)).join(', ') : 'Labels'}</button>
-    <label class="pill date-pill" title="Due date">${I.cal}<input type="date" id="d-due" value="${esc(d.dueDate || '')}"></label>`;
+    <label class="pill date-pill" title="Due date">${I.cal}<input type="date" id="d-due" value="${esc(d.dueDate || '')}"></label>
+    <label class="pill est-pill" title="Estimate in hours">${I.clock}<input id="d-est" inputmode="decimal" autocomplete="off" placeholder="Estimate" value="${esc(d.estimateText || '')}"><span class="muted">h</span></label>`;
 }
 function refreshDraft() { const el = $('#d-props'); if (el) el.innerHTML = draftProps(); }
 async function createIssue() {
   const title = $('#d-title').value.trim();
   if (!title) { $('#d-title').focus(); toast('Give the issue a title', true); return; }
-  const data = { ...S.draft, title, description: $('#d-desc').value, dueDate: $('#d-due').value || null, creatorId: me() };
+  const est = parseHours($('#d-est')?.value ?? '');
+  if (est === null || est < 0) { $('#d-est').focus(); toast('Estimate must be a number of hours, like 6 or 1.5.', true); return; }
+  const { estimateText, ...draft } = S.draft;
+  const data = { ...draft, title, description: $('#d-desc').value, dueDate: $('#d-due').value || null, estimate: est || null, creatorId: me() };
   closeModal();
   await mutate(() => api.create('issues', data), (r) => `Created ${S.db.meta.teamKey}-${r.number}`);
 }
@@ -1079,7 +1104,7 @@ function timesheetPage(weekArg) {
   }).join('');
   const body = rows.map((i, r) => `<tr>
       <td class="ts-issue"><a href="#/issue/${issueKey(i)}"><span class="ts-key">${issueKey(i)}</span>${statusIcon(i.status)}<span class="ts-title">${esc(i.title)}</span></a>
-        <div class="ts-sub">${projChip(i) || '<span class="muted">No project</span>'}${i.assigneeId && i.assigneeId !== memberId ? ` <span class="muted">· ${esc(member(i.assigneeId)?.name || '')}</span>` : ''}</div></td>
+        <div class="ts-sub">${projChip(i) || '<span class="muted">No project</span>'}${estChip(i)}${i.assigneeId && i.assigneeId !== memberId ? ` <span class="muted">· ${esc(member(i.assigneeId)?.name || '')}</span>` : ''}</div></td>
       ${d.days.map((x, k) => {
         const h = hours[i.id]?.[x.date], s = sugAt[i.id]?.[x.date];
         const hint = s ? ` placeholder="${fmtH(s.hours)}" title="Suggested from: ${esc(s.reason)}"` : '';
@@ -1168,7 +1193,11 @@ function hoursRange() {
 function hoursPage() {
   const [from, to] = hoursRange();
   const by = S.hours.by;
-  const d = viewData('hours', `hours:${from}:${to}:${by}`, () => api.call('GET', `/api/hours?from=${from}&to=${to}&by=${by}`));
+  const estBy = S.hours.estBy;
+  const d = viewData('hours', `hours:${from}:${to}:${by}:${estBy}`, async () => {
+    const [h, est] = await Promise.all([api.call('GET', `/api/hours?from=${from}&to=${to}&by=${by}`), api.call('GET', `/api/estimates?by=${estBy}`)]);
+    return { ...h, est };
+  });
   const head = `
   <header class="page-head"><div class="page-head-row">${navToggle()}
     <div><h1 class="page-title">Hours</h1><p class="page-sub">Where the time went, from everyone's timesheets.</p></div>
@@ -1181,7 +1210,7 @@ function hoursPage() {
     <div class="seg">${[['project', 'Project'], ['member', 'Person'], ['issue', 'Issue']].map(([k, l]) => `<button data-act="hours-by" data-by="${k}" class="${by === k ? 'on' : ''}">${l}</button>`).join('')}</div>
   </div></header>`;
   if (!d) return head + (V.error ? loadErrorHtml('the hours') : loadingHtml());
-  if (d.from !== from || d.to !== to || d.by !== by) return head + loadingHtml();
+  if (d.from !== from || d.to !== to || d.by !== by || d.est?.by !== estBy) return head + loadingHtml();
   const name = (r) => by === 'project' ? (byId('projects', r.key)?.name || 'No project')
     : by === 'member' ? (member(r.key)?.name || 'Removed person')
     : `${S.db.meta.teamKey}-${r.number} ${r.title || ''}`;
@@ -1209,7 +1238,26 @@ function hoursPage() {
       <section class="card"><div class="card-head"><h2>Hours per week</h2></div>
         ${barList(d.weeks.map((x) => ({ name: weekLabel(x.weekStart), icon: '', n: x.hours })), d.total, hoursUnit, fmtH)}</section>
     </div>` : `<div class="empty"><h3>No hours in this period</h3><p>Hours show up here once people log them on their timesheet.</p>${canLogTime() ? '<a class="btn primary" href="#/timesheet">Open my timesheet</a>' : ''}</div>`}
+    ${estimatesCard(d.est)}
   </div>`;
+}
+
+/** Done issues: what we guessed against what it took, all time (TRK-39). */
+function estimatesCard(e) {
+  const issueName = (i) => `${S.db.meta.teamKey}-${i.number}`;
+  const keyName = (k) => e.by === 'project' ? (byId('projects', k)?.name || 'No project') : (byId('labels', k)?.name || 'No label');
+  const keyIcon = (k) => { const x = byId(e.by === 'project' ? 'projects' : 'labels', k); return x ? dot(x.color) : (e.by === 'project' ? I.projects : I.labels || ''); };
+  const ratio = (a, est) => est ? `<span class="est-ratio ${a > est ? 'over' : ''}">${Math.round((a * 100) / est)}%</span>` : '';
+  const seg = `<div class="seg">${[['project', 'Project'], ['label', 'Label']].map(([k, l]) => `<button data-act="est-by" data-by="${k}" class="${e.by === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+  const head = `<div class="card-head"><h2>Estimates vs actual</h2><span class="spacer"></span>${seg}</div>`;
+  if (!e.issues) return `<section class="card est-card">${head}<div class="empty-sm">No finished issues with an estimate yet. Add an estimate on an issue, log hours on it, and mark it Done to see how close the guess was.</div></section>`;
+  return `<section class="card est-card">${head}
+    <p class="est-sum">${e.issues} finished issue${e.issues === 1 ? '' : 's'}: estimated <b>${fmtH(e.estimate)} h</b>, took <b>${fmtH(e.actual)} h</b> ${ratio(e.actual, e.estimate)}</p>
+    <div class="ov-grid">
+      <table class="hours-table"><thead><tr><th>${e.by === 'project' ? 'Project' : 'Label'}</th><th>Issues</th><th>Estimated</th><th>Actual</th><th>Actual / estimate</th></tr></thead>
+        <tbody>${e.rows.map((r) => `<tr><td class="hn">${keyIcon(r.key)}<span>${esc(keyName(r.key))}</span></td><td>${r.issues}</td><td>${fmtH(r.estimate)}</td><td><b>${fmtH(r.actual)}</b></td><td>${ratio(r.actual, r.estimate)}</td></tr>`).join('')}</tbody></table>
+      <div><h3 class="est-h3">Biggest overruns</h3>${e.overruns.length ? `<ul class="est-over-list">${e.overruns.map((i) => `<li><a href="#/issue/${issueName(i)}"><span class="mono">${issueName(i)}</span> ${esc(i.title)}</a><span class="est-ratio over">${fmtH(i.actual)} of ${fmtH(i.estimate)} h</span></li>`).join('')}</ul>` : '<div class="empty-sm">Nothing went over its estimate.</div>'}</div>
+    </div></section>`;
 }
 
 // ---------- projects ----------
@@ -1234,6 +1282,13 @@ function projectsPage() {
       : `<div class="empty"><h3>No projects yet</h3><p>Projects group related issues together.</p><button class="btn primary" data-act="new-project">${I.plus} New project</button></div>`}
   </div>`;
 }
+/** "12 of 40 h estimated" for a project's strip, from the workspace summary (TRK-39). */
+function projHours(pid) {
+  const { estimate = 0, logged = 0 } = S.db.stats.projects[pid] || {};
+  if (!estimate && !logged) return '';
+  const over = estimate && logged > estimate;
+  return `<span class="ps-item ${over ? 'est-over' : ''}" title="Hours logged on this project's issues, against the total of their estimates">${I.clock}${estimate ? `${fmtH(logged)} of ${fmtH(estimate)} h estimated` : `${fmtH(logged)} h logged`}</span>`;
+}
 function projectPage(id) {
   const p = byId('projects', id);
   if (!p) return notFound('Project not found');
@@ -1242,6 +1297,7 @@ function projectPage(id) {
     <span class="ps-item">${avatar(p.leadId, 'xs')}${esc(member(p.leadId)?.name || 'No lead')}</span>
     <span class="ps-item">${I.cal}${p.targetDate ? fmtDue(p.targetDate) : 'No target date'}</span>
     <span class="ps-item"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.done}/${st.total} done · ${st.pct}%</span>
+    ${projHours(p.id)}
     <span class="spacer"></span><button class="btn ghost sm" data-act="edit-project" data-id="${p.id}">${I.edit} Edit project</button></div>`;
   return issuesPage({
     key: 'project:' + p.id, title: p.name, subtitle: esc(p.description || ''), base: (i) => i.projectId === p.id,
@@ -1448,6 +1504,7 @@ const actions = {
   },
   'hours-range': (t) => { S.hours.range = t.dataset.range; store('tl-hours-range', S.hours.range); render(); },
   'hours-by': (t) => { S.hours.by = t.dataset.by; store('tl-hours-by', S.hours.by); render(); },
+  'est-by': (t) => { S.hours.estBy = t.dataset.by; store('tl-est-by', S.hours.estBy); render(); },
   retry: () => { V.sig = null; render(); },
   'sign-out': async () => {
     try { await api.call('POST', '/api/auth/logout'); } catch (e) {}
@@ -1523,6 +1580,7 @@ document.addEventListener('input', (e) => {
   else if (t.id === 'f-title') autosize(t);
   else if (t.id === 'f-desc') { autosize(t); debounce('desc', 700, () => saveQuiet(t.dataset.id, { description: t.value })); }
   else if (t.id === 'pal-input') { S.pal.active = 0; drawPalette(); }
+  else if (t.id === 'd-est' && S.draft) S.draft.estimateText = t.value;   // kept when the pills redraw
 });
 
 document.addEventListener('focusout', (e) => {
@@ -1553,6 +1611,13 @@ document.addEventListener('change', (e) => {
     S.hours = { ...S.hours, range: 'custom', from: t.id === 'hours-from' ? t.value || from : from, to: t.id === 'hours-to' ? t.value || to : to };
     if (S.hours.to < S.hours.from) S.hours.to = S.hours.from;
     render(); return;
+  }
+  if (t.classList.contains('prop-est')) {
+    const v = parseHours(t.value), i = byId('issues', t.dataset.id);
+    if (v === null || v < 0 || v > 9999) { toast('Estimate must be a number of hours, like 6 or 1.5.', true); t.value = i?.estimate ? fmtH(i.estimate) : ''; return; }
+    if ((v || null) === (i?.estimate ?? null)) { t.value = v ? fmtH(v) : ''; return; }
+    mutate(() => api.update('issues', t.dataset.id, { estimate: v || null }), v ? `Estimate set to ${fmtH(v)} h` : 'Estimate removed');
+    return;
   }
   if (t.classList.contains('prop-date')) mutate(() => api.update('issues', t.dataset.id, { dueDate: t.value || null }));
   else if (t.id === 'd-due') S.draft.dueDate = t.value || null;
