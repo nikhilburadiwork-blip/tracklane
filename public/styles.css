@@ -619,3 +619,25 @@ body.has-tape #app { height: calc(100vh - 31px); height: calc(100dvh - 31px); }
   .tape-view { overflow-x: auto; -webkit-mask-image: none; mask-image: none; }
   .tape-label i { animation: none; }
 }
+
+/* ---------- weekly recap (TRK-42) ---------- */
+.recap-banner { display: flex; align-items: center; gap: 12px; padding: 12px 16px; margin-bottom: 16px; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); border-radius: 12px; background: color-mix(in srgb, var(--accent) 7%, var(--surface)); font-size: 13.5px; }
+.recap-banner > svg { width: 18px; height: 18px; color: var(--accent); flex: none; }
+.recap-banner span { flex: 1; min-width: 0; }
+.recap .ts-note { margin-bottom: 16px; }
+.recap-list { display: flex; flex-direction: column; margin-top: 6px; }
+.recap-issue { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border); color: var(--text); font-size: 13.5px; min-width: 0; }
+.recap-list .recap-issue:last-child { border-bottom: 0; }
+.recap-issue .mono { color: var(--muted); flex: none; }
+.recap-issue .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recap-issue:hover .t { text-decoration: underline; }
+.win { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0 4px; }
+.win > svg { width: 22px; height: 22px; flex: none; margin-top: 6px; }
+.win > div { flex: 1; min-width: 0; }
+.win .recap-issue { border: 0; padding: 4px 0; font-size: 16px; font-family: var(--serif); }
+.win-why { color: var(--muted); font-size: 13px; }
+.streaks { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.streak { display: flex; align-items: center; gap: 12px; font-size: 13.5px; color: var(--muted); }
+.streak-n { display: grid; place-items: center; min-width: 40px; height: 40px; padding: 0 6px; border-radius: 10px; background: var(--hover); font: 500 20px/1 var(--serif); color: var(--faint); font-variant-numeric: tabular-nums; }
+.streak.on { color: var(--text); }
+.streak.on .streak-n { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
