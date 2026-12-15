@@ -1078,7 +1078,7 @@ function overviewPage() {
       <section class="card"><div class="card-head"><h2>Assigned to you</h2><a class="link" href="#/my-issues">View all</a></div>
         ${mine.length ? `<div class="mini-list">${mine.map((i) => issueRow(i, true)).join('')}</div>` : `<div class="empty-sm">Nothing assigned to you. Nice.</div>`}</section>
       <section class="card"><div class="card-head"><h2>Projects</h2><a class="link" href="#/projects">View all</a></div>
-        <div class="mini-proj">${S.db.projects.filter((p) => p.status !== 'completed').map((p) => { const st = projStats(p.id); return `<a href="#/projects/${p.id}"><span class="pname">${dot(p.color)}${esc(p.name)}</span><span class="progress"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.pct}%</span></a>`; }).join('') || `<div class="empty-sm">No active projects.</div>`}</div></section>
+        <div class="mini-proj">${S.db.projects.filter((p) => p.status !== 'completed').map((p) => { const st = projStats(p.id); return `<a href="#/projects/${p.id}"><span class="pname">${dot(p.color)}${esc(p.name)}</span>${['at_risk', 'behind'].includes(fcOf(p.id)?.status) ? fcChip(p.id, false) : '<span></span>'}<span class="progress"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.pct}%</span></a>`; }).join('') || `<div class="empty-sm">No active projects.</div>`}</div></section>
       <section class="card span2"><div class="card-head"><h2>Breakdown</h2></div>
         <div class="breakdown">
           <div><h3 class="bl-title">All issues by status</h3>${barList(byStatus, o.total)}</div>
@@ -1370,6 +1370,7 @@ function projectsPage() {
       <span>${pstatusChip(p.status)}</span>
       <span class="lead">${avatar(p.leadId, 'xs')}${esc(member(p.leadId)?.name || 'No lead')}</span>
       <span class="muted">${p.targetDate ? fmtDue(p.targetDate) : '—'}</span>
+      <span class="fc-cell">${p.status === 'completed' ? '<span class="muted">—</span>' : fcChip(p.id)}</span>
       <span class="progress"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.done}/${st.total}</span>
     </a>`;
   }).join('');
@@ -1379,9 +1380,44 @@ function projectsPage() {
     <span class="spacer"></span><button class="btn primary" data-act="new-project">${I.plus}<span class="btn-t">New project</span></button>
   </div><div class="filters" style="padding:8px 0 0;border:0"></div></header>
   <div class="ptable">
-    ${S.db.projects.length ? `<div class="prow head"><span>Name</span><span>Status</span><span>Lead</span><span>Target</span><span>Progress</span></div>${rows}`
+    ${S.db.projects.length ? `<div class="prow head"><span>Name</span><span>Status</span><span>Lead</span><span>Target</span><span>Forecast</span><span>Progress</span></div>${rows}`
       : `<div class="empty"><h3>No projects yet</h3><p>Projects group related issues together.</p><button class="btn primary" data-act="new-project">${I.plus} New project</button></div>`}
   </div>`;
+}
+// ---------- finish forecast (TRK-44) ----------
+const FC_LABEL = { on_track: 'On track', at_risk: 'At risk', behind: 'Behind', no_target: 'Likely', no_history: 'Not enough history', done: 'All done' };
+const fcOf = (pid) => S.db.stats.projects[pid]?.forecast || null;
+/** Plain-English explanation of a forecast, for tooltips and the project page. */
+function fcWhy(f) {
+  if (!f) return '';
+  if (f.status === 'done') return 'Every issue in this project is done or canceled.';
+  const left = `${f.remaining} open issue${f.remaining === 1 ? '' : 's'} left.`;
+  if (!f.basis) return `${left} Not enough closed issues yet to see a pace: it needs 2 closed in the last 8 weeks${f.estimated ? ', or estimates on at least half the open issues plus hours logged' : ''}.`
+    + (f.status === 'behind' ? ' The target date has already passed.' : '');
+  const pace = f.basis === 'issues'
+    ? `Based on ${f.closed8} issue${f.closed8 === 1 ? '' : 's'} closed in the last 8 weeks (${f.closed4} in the last 4).`
+    : `Based on ${fmtH(f.hoursLeft)} h of estimated work left at the ${fmtH(f.hoursPerWeek)} h a week the team is logging.`;
+  const target = !f.target ? 'No target date set.'
+    : f.status === 'on_track' ? `Even the latest date beats the target of ${fmtDue(f.target)}.`
+    : f.status === 'at_risk' ? `The likely date makes the target of ${fmtDue(f.target)}, but a slower pace would miss it.`
+    : f.target < ymd(new Date()) ? `The target of ${fmtDue(f.target)} has passed with work still open.`
+    : `At this pace it misses the target of ${fmtDue(f.target)}.`;
+  return `${left} ${pace} Earliest ${fmtDue(f.earliest)}, latest ${fmtDue(f.latest)}. ${target}`;
+}
+/** Small status chip: "At risk · Jan 12". */
+function fcChip(pid, withDate = true) {
+  const f = fcOf(pid);
+  if (!f) return '<span class="muted">—</span>';
+  const date = withDate && f.likely ? ` · ${fmtDue(f.likely)}` : '';
+  return `<span class="fc-chip fc-${f.status}" title="${esc(fcWhy(f))}"><i></i>${FC_LABEL[f.status]}${date}</span>`;
+}
+/** Project page: likely finish with its range. */
+function fcStrip(pid) {
+  const f = fcOf(pid);
+  if (!f || f.status === 'done') return '';
+  return `<span class="ps-item fc-strip" title="${esc(fcWhy(f))}">${fcChip(pid, false)}${f.likely
+    ? `Likely done <b>${fmtDue(f.likely)}</b> <span class="muted">(${fmtDue(f.earliest)} – ${fmtDue(f.latest)})</span>`
+    : '<span class="muted">No finish date yet</span>'}</span>`;
 }
 /** "12 of 40 h estimated" for a project's strip, from the workspace summary (TRK-39). */
 function projHours(pid) {
@@ -1399,6 +1435,7 @@ function projectPage(id) {
     <span class="ps-item">${I.cal}${p.targetDate ? fmtDue(p.targetDate) : 'No target date'}</span>
     <span class="ps-item"><span class="bar"><i style="width:${st.pct}%;background:${esc(p.color)}"></i></span>${st.done}/${st.total} done · ${st.pct}%</span>
     ${projHours(p.id)}
+    ${fcStrip(p.id)}
     <span class="spacer"></span><button class="btn ghost sm" data-act="edit-project" data-id="${p.id}">${I.edit} Edit project</button></div>`;
   return issuesPage({
     key: 'project:' + p.id, title: p.name, subtitle: esc(p.description || ''), base: (i) => i.projectId === p.id,
