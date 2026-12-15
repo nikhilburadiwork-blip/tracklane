@@ -97,6 +97,7 @@ The app reads through a few small endpoints instead of downloading everything:
 | `POST /api/timesheet/hours` | save one cell: `{ issueId, date, hours }` (0 removes it). Also `leave`, `fill` (accepted suggestions), `submit`, `withdraw`, and for admins `approve`, `reopen` |
 | `GET /api/timesheet/suggest?week=2026-12-14` | suggested hours for your empty days, from your activity that week |
 | `GET /api/hours?from=&to=&by=project` | the hours report, grouped by `project`, `member` or `issue` |
+| `GET /api/estimates?by=project` | done issues with an estimate: estimated vs actual hours, grouped by `project` or `label`, plus the biggest overruns |
 | `GET /api/export` | everything as one JSON file, timesheets included (Settings → Download backup) |
 
 You can open the data in SSMS or Azure Data Studio, or query it directly:
@@ -231,6 +232,11 @@ full-text indexes) can't go in a migration; run those by hand.
   on each. Suggestions show faintly until you **Accept** them, and never overwrite hours you typed.
 - **Hours** (P&L, hours only for now): total and approved hours for this week, last week, this month,
   last month, this year or any dates, grouped by project, person or issue, with hours per week.
+  **Estimates vs actual** compares the estimate on each finished issue with the hours logged on it,
+  by project or label, and lists the biggest overruns.
+- **Estimates**: give an issue an estimate in hours (on the issue page or when creating it). Lists, the
+  board and the timesheet show hours logged against it, in red once it goes over; project pages show
+  logged hours against the total estimate.
 - **Settings**: your account and password, workspace name, issue ID prefix, members and their sign-in, labels, theme, backup download
 - **Loads only what's on screen**: lists and board columns load 50 issues at a time and fetch more as you scroll; search, filters, counts and the overview are worked out by the database
 - **Collapsible sidebar** (icon-only mode) with a database connection badge
