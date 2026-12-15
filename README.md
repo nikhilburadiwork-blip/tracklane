@@ -227,6 +227,10 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Filters**: search plus status, priority, assignee, label and project
 - **Issue page**: title and description that save as you type, a properties panel that stays in view, comments and change history
 - **Projects**: status, lead, target date, color, progress bar
+- **Finish forecast**: each active project gets a likely finish date with an earliest–latest range, from the
+  issues it actually closed in the last 4 and 8 weeks (or, early on, estimated hours left at the hours being
+  logged). Against the target date it's **On track**, **At risk** (likely makes it, a slower pace wouldn't) or
+  **Behind**. Shown on the Projects list and project pages, and at-risk projects are flagged on the Overview.
 - **Timesheet**: a week grid (Monday to Sunday) of the issues assigned to you, plus any you add.
   Type hours like `7.5` or `7:30`; each cell saves on its own. Tick **Leave** for days off. **Submit week**
   sends it to an admin, who approves it (the hours lock) or reopens it. You can withdraw a submitted week

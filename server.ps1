@@ -976,6 +976,69 @@ function Get-IssueDetail([string]$Ref) {
   [ordered]@{ issue = $i; comments = @($feed) }
 }
 
+# Finish forecast per active project (TRK-44), from the team's real pace:
+#  - issues closed in the project over the last 4 and 8 weeks (rolling, ending today) give a range:
+#    earliest at the faster of the two paces, latest at the slower, likely at their average;
+#  - with too few closures, hours logged per week against the estimates left can stand in;
+#  - against the target date: on_track (even the latest date makes it), at_risk (likely does, latest
+#    doesn't), behind (likely misses it, or the target has passed with work left).
+$ForecastMinClosed = 2
+function Get-Forecast {
+  $today = [datetime]::Today
+  $now = Get-Now; $d28 = $now - 28L * 86400000; $d56 = $now - 56L * 86400000
+  $out = [ordered]@{}
+  $closed = @{}
+  foreach ($r in (Invoke-Sql @'
+SELECT i.ProjectId AS k, COUNT(DISTINCT CASE WHEN c.CreatedAt >= @D28 THEN i.Id END) AS c4, COUNT(DISTINCT i.Id) AS c8
+FROM dbo.Comments c JOIN dbo.Issues i ON i.Id = c.IssueId
+WHERE c.Kind = 'activity' AND c.Field = 'status' AND c.ToValue = 'done' AND c.CreatedAt >= @D56 AND i.Status = 'done' AND i.ProjectId IS NOT NULL
+GROUP BY i.ProjectId
+'@ @{ D28 = $d28; D56 = $d56 })) { $closed[$r['k']] = @{ c4 = [int]$r['c4']; c8 = [int]$r['c8'] } }
+  $hrs = @{}
+  foreach ($r in (Invoke-Sql 'SELECT i.ProjectId AS k, SUM(t.Hours) AS h FROM dbo.TimeEntries t JOIN dbo.Issues i ON i.Id = t.IssueId WHERE t.WorkDate > @F AND t.WorkDate <= @T AND i.ProjectId IS NOT NULL GROUP BY i.ProjectId' @{ F = $today.AddDays(-28); T = $today })) { $hrs[$r['k']] = [double]$r['h'] }
+  $open = @{}
+  foreach ($r in (Invoke-Sql @'
+SELECT i.ProjectId AS k, COUNT(*) AS n, SUM(CASE WHEN i.EstimateHours IS NOT NULL THEN 1 ELSE 0 END) AS withEst,
+       SUM(CASE WHEN i.EstimateHours IS NULL THEN 0 WHEN i.EstimateHours > ISNULL(t.h, 0) THEN i.EstimateHours - ISNULL(t.h, 0) ELSE 0 END) AS leftH
+FROM dbo.Issues i LEFT JOIN (SELECT IssueId, SUM(Hours) AS h FROM dbo.TimeEntries GROUP BY IssueId) t ON t.IssueId = i.Id
+WHERE i.Status NOT IN ('done', 'canceled') AND i.ProjectId IS NOT NULL GROUP BY i.ProjectId
+'@)) { $open[$r['k']] = @{ n = [int]$r['n']; withEst = [int]$r['withEst']; leftH = [double]$r['leftH'] } }
+  $day = { param([double]$weeks) $today.AddDays([Math]::Ceiling($weeks * 7)).ToString('yyyy-MM-dd') }
+  foreach ($p in (Invoke-Sql "SELECT Id, TargetDate FROM dbo.Projects WHERE Status IN ('planned', 'in_progress', 'paused')")) {
+    $id = $p['Id']; $target = $p['TargetDate']
+    $o = $open[$id] ?? @{ n = 0; withEst = 0; leftH = 0.0 }
+    $c = $closed[$id] ?? @{ c4 = 0; c8 = 0 }
+    $f = [ordered]@{
+      remaining = $o.n; closed4 = $c.c4; closed8 = $c.c8; perWeek = [Math]::Round($c.c8 / 8, 2)
+      hoursPerWeek = [Math]::Round(($hrs[$id] ?? 0) / 4, 1); hoursLeft = [Math]::Round($o.leftH, 1); estimated = $o.withEst
+      basis = $null; earliest = $null; likely = $null; latest = $null; target = $target; status = 'no_history'
+    }
+    if ($o.n -eq 0) { $f.status = 'done'; $out[$id] = $f; continue }
+    if ($c.c8 -ge $ForecastMinClosed) {
+      $p4 = [double]$c.c4 / 4; $p8 = [double]$c.c8 / 8   # doubles: [Math]::Max(0, 0.5) on ints would round to 0
+      $fast = [Math]::Max($p4, $p8); $slow = [Math]::Min($p4, $p8); if ($slow -lt $p8 / 2) { $slow = $p8 / 2 }
+      $f.basis = 'issues'
+      $f.earliest = & $day ($o.n / $fast); $f.likely = & $day ($o.n / (($p4 + $p8) / 2)); $f.latest = & $day ($o.n / $slow)
+    }
+    elseif ($o.withEst * 2 -ge $o.n -and $f.hoursPerWeek -gt 0 -and $o.leftH -gt 0) {
+      # Not enough closed issues yet: estimated hours left at the hours-per-week the team is putting in
+      $w = $o.leftH / $f.hoursPerWeek
+      $f.basis = 'hours'
+      $f.earliest = & $day ($w * 0.8); $f.likely = & $day $w; $f.latest = & $day ($w * 1.3)
+    }
+    if ($f.basis) {
+      $t = [string]$target
+      $f.status = if (-not $t) { 'no_target' }
+                  elseif ($t -lt $today.ToString('yyyy-MM-dd')) { 'behind' }
+                  elseif ($f.latest -le $t) { 'on_track' }
+                  elseif ($f.likely -le $t) { 'at_risk' }
+                  else { 'behind' }
+    }
+    elseif ($target -and [string]$target -lt $today.ToString('yyyy-MM-dd')) { $f.status = 'behind' }   # target passed, work left
+    $out[$id] = $f
+  }
+  return $out
+}
 # Small workspace summary the app loads at start and after every change.
 function Get-Workspace {
   $s = [ordered]@{ meta = (Get-Meta) }
@@ -988,6 +1051,8 @@ function Get-Workspace {
   foreach ($r in (Invoke-Sql 'SELECT i.ProjectId AS k, SUM(t.Hours) AS h FROM dbo.TimeEntries t JOIN dbo.Issues i ON i.Id = t.IssueId WHERE i.ProjectId IS NOT NULL GROUP BY i.ProjectId')) {
     if ($st.projects.Contains($r['k'])) { $st.projects[$r['k']].logged = [double]$r['h'] }
   }
+  $fc = Get-Forecast
+  foreach ($k in @($st.projects.Keys)) { if ($fc.Contains($k)) { $st.projects[$k].forecast = $fc[$k] } }
   foreach ($r in (Invoke-Sql "SELECT AssigneeId AS k, COUNT(*) AS n FROM dbo.Issues WHERE AssigneeId IS NOT NULL AND Status NOT IN ('done', 'canceled') GROUP BY AssigneeId")) {
     $st.memberOpen[$r['k']] = [int]$r['n']
   }
