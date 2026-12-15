@@ -94,7 +94,7 @@ The app reads through a few small endpoints instead of downloading everything:
 | `GET /api/issues/TRK-21/full` | one issue with its comments and history |
 | `GET /api/overview` | the Overview numbers and lists |
 | `GET /api/timesheet?week=2026-12-14` | one person's week: rows, hours, leave days and whether it's submitted or approved (`&member=` for admins) |
-| `POST /api/timesheet/hours` | save one cell: `{ issueId, date, hours }` (0 removes it). Also `leave`, `fill` (accepted suggestions), `submit`, `withdraw`, and for admins `approve`, `reopen` |
+| `POST /api/timesheet/hours` | save one cell: `{ issueId, date, hours }` (0 removes it). Also `add` (adds to a cell, used by focus mode), `leave`, `fill` (accepted suggestions), `submit`, `withdraw`, and for admins `approve`, `reopen` |
 | `GET /api/timesheet/suggest?week=2026-12-14` | suggested hours for your empty days, from your activity that week |
 | `GET /api/hours?from=&to=&by=project` | the hours report, grouped by `project`, `member` or `issue` |
 | `GET /api/estimates?by=project` | done issues with an estimate: estimated vs actual hours, grouped by `project` or `label`, plus the biggest overruns |
@@ -244,6 +244,10 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Workload radar** (admins only): quietly flags anyone logging more than 45 h a week for 3 weeks
   running, or with no leave for 90 days. Flagged people show in a "Worth a check-in" card on the
   Overview; the Hours page has everyone's last 8 weeks. The limits are settings at the top of `server.ps1`.
+- **Focus mode**: on an issue, click **Focus** and everything else gets out of the way: just the issue and a
+  timer. Pause, step back to Ticker (a small timer stays in the corner), or **Stop and log**, which adds the
+  time, rounded to 15 minutes and editable before saving, to your timesheet for that issue and the day you
+  started. The timer survives a reload.
 - **Your week** (weekly recap): issues you closed, hours logged against last week, issues created, comments,
   your biggest win (the highest-priority issue you closed) and streaks: weeks of on-time timesheets (submitted
   by the following Monday) and weeks in a row closing issues. From Friday the Overview says it's ready.
