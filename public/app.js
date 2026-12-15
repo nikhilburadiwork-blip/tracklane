@@ -20,6 +20,9 @@ const S = {
   health: null,
   filters: emptyFilters(),
   collapsed: {},
+  tsMember: null,      // admin looking at someone else's timesheet (TRK-37)
+  tsExtra: {},         // week -> issue ids added by hand to the timesheet
+  hours: { range: load('tl-hours-range', 'this-month'), by: load('tl-hours-by', 'project'), from: null, to: null },
   ctx: { base: () => true, defaults: {} },
   listKey: null,
   menu: null, overlay: null, modal: null, draft: null, pal: null,
@@ -82,6 +85,9 @@ const I = {
   search: svg('<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/>'),
   chev: svg('<path d="M4.5 6.5L8 10l3.5-3.5"/>', 14),
   chevR: svg('<path d="M6.5 4.5L10 8l-3.5 3.5"/>', 12),
+  chevL: svg('<path d="M9.5 4.5L6 8l3.5 3.5"/>', 12),
+  clock: svg('<circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.3 1.4"/>'),
+  chart: svg('<path d="M2.5 13.5h11"/><path d="M4.5 11V7.5M8 11V4M11.5 11V8.5"/>'),
   check: svg('<path d="M3.5 8.5l3 3 6-7"/>', 14),
   x: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
   list: svg('<path d="M3 4.5h10M3 8h10M3 11.5h10"/>', 14),
@@ -372,13 +378,15 @@ function page(r) {
     case 'projects': return r.arg ? projectPage(r.arg) : projectsPage();
     case 'issue': return issuePage(r.arg);
     case 'settings': return settingsPage();
+    case 'timesheet': return timesheetPage(r.arg);
+    case 'hours': return hoursPage();
     default: return notFound('Page not found');
   }
 }
 function pageTitle(r) {
   if (r.name === 'issue') { const i = V.kind === 'issue' ? V.data?.issue : null; return i ? `${issueKey(i)} ${i.title}` : 'Issue'; }
   if (r.name === 'projects' && r.arg) return byId('projects', r.arg)?.name || 'Project';
-  return { overview: 'Overview', 'my-issues': 'My issues', issues: 'Issues', projects: 'Projects', settings: 'Settings' }[r.name] || 'Ticker';
+  return { overview: 'Overview', 'my-issues': 'My issues', issues: 'Issues', projects: 'Projects', settings: 'Settings', timesheet: 'Timesheet', hours: 'Hours' }[r.name] || 'Ticker';
 }
 const navToggle = () => `<button class="ib nav-toggle" data-act="toggle-nav" title="Menu">${I.menu}</button>`;
 const notFound = (msg) => `<div class="empty"><h3>${esc(msg)}</h3><p>It may have been deleted.</p><a class="btn" href="#/issues">Back to issues</a></div>`;
@@ -405,6 +413,8 @@ function sidebar(r) {
       ${nav('#/my-issues', I.me, 'My issues', r.name === 'my-issues', myOpen || '')}
       ${nav('#/issues', I.issues, 'Issues', r.name === 'issues' || r.name === 'issue')}
       ${nav('#/projects', I.projects, 'Projects', r.name === 'projects' && !r.arg)}
+      ${canLogTime() || isAdmin() ? nav('#/timesheet', I.clock, 'Timesheet', r.name === 'timesheet') : ''}
+      ${nav('#/hours', I.chart, 'Hours', r.name === 'hours')}
     </nav>
     <div class="nav-label">Active projects</div>
     <nav class="nav-group">
@@ -957,16 +967,227 @@ function overviewPage() {
 }
 
 /** Single-series horizontal bar list: label + bar + value per row, with a hover tooltip on the whole row. */
-function barList(rows, total) {
+function barList(rows, total, unit = (n) => `${n} issue${n === 1 ? '' : 's'}`, show = (n) => n) {
   const max = Math.max(1, ...rows.map((r) => r.n));
   return `<div class="barlist" role="table">${rows.map((r) => {
     const pct = total ? Math.round((r.n * 100) / total) : 0;
-    const tip = `${r.name}: ${r.n} issue${r.n === 1 ? '' : 's'} (${pct}%)`;
+    const tip = `${r.name}: ${unit(r.n)} (${pct}%)`;
     return `<div class="bl-row" role="row" data-tip="${esc(tip)}" aria-label="${esc(tip)}">
       <span class="bl-label" role="cell">${r.icon}<span>${esc(r.name)}</span></span>
       <span class="bl-track" role="cell"><i style="width:${r.n ? Math.max(2, (r.n * 100) / max) : 0}%"></i></span>
-      <span class="bl-val" role="cell">${r.n}</span></div>`;
+      <span class="bl-val" role="cell">${show(r.n)}</span></div>`;
   }).join('')}</div>`;
+}
+
+// ---------- timesheet (TRK-37) ----------
+// One person's week, Monday to Sunday: hours per issue per day, plus leave days.
+// Each cell saves on its own when you leave it (or press Enter). Submitting sends the week to an
+// admin; an approved week is locked until an admin reopens it.
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const parseYmd = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
+const mondayOf = (s) => { const d = s ? parseYmd(s) : new Date(); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return ymd(d); };
+const fmtH = (n) => String(Math.round((n || 0) * 100) / 100);
+const hoursUnit = (n) => `${fmtH(n)} hour${n === 1 ? '' : 's'}`;
+function weekLabel(monday) {
+  const a = parseYmd(monday), b = parseYmd(addDays(monday, 6));
+  const same = a.getMonth() === b.getMonth();
+  return `${a.toLocaleDateString(undefined, same ? { day: 'numeric' } : { day: 'numeric', month: 'short' })} – ${b.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+}
+/** "7.5", "7,5" and "7:30" all mean seven and a half hours. Returns null when it isn't a number. */
+function parseHours(text) {
+  const s = String(text).trim().replace(',', '.');
+  if (!s) return 0;
+  const hm = s.match(/^(\d{1,2}):([0-5]\d)$/);
+  const n = hm ? +hm[1] + +hm[2] / 60 : Number(s);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+}
+const canLogTime = () => canEdit();
+function timesheetPage(weekArg) {
+  const week = mondayOf(weekArg && /^\d{4}-\d{2}-\d{2}$/.test(weekArg) ? weekArg : null);
+  const memberId = isAdmin() && S.tsMember ? S.tsMember : me();
+  const own = memberId === me();
+  const d = viewData('timesheet', `ts:${memberId}:${week}`, async () => {
+    const [sheet, pending] = await Promise.all([
+      api.call('GET', `/api/timesheet?week=${week}&member=${encodeURIComponent(memberId)}`),
+      isAdmin() ? api.call('GET', '/api/timesheet/pending') : Promise.resolve({ weeks: [] }),
+    ]);
+    remember(sheet.issues);
+    return { ...sheet, pending: pending.weeks || [] };
+  });
+  const thisWeek = mondayOf(null);
+  const who = member(memberId);
+  const pickWho = isAdmin()
+    ? `<select class="ts-who" id="ts-member" title="Whose timesheet">${people().filter((m) => m.role !== 'viewer' || m.id === memberId).map((m) => `<option value="${m.id}" ${m.id === memberId ? 'selected' : ''}>${esc(m.name)}${m.id === me() ? ' (you)' : ''}</option>`).join('')}</select>` : '';
+  const head = `
+  <header class="page-head"><div class="page-head-row">${navToggle()}
+    <div><h1 class="page-title">Timesheet</h1><p class="page-sub">${own ? 'Your' : esc(who?.name || 'Someone') + "'s"} week: ${weekLabel(week)}${d ? ` · <b>${fmtH(d.total)} h</b> logged` : ''}</p></div>
+    <span class="spacer"></span>${pickWho}
+    <div class="seg ts-weeknav"><button data-act="ts-week" data-week="${addDays(week, -7)}" title="Previous week">${I.chevL}</button><button data-act="ts-week" data-week="${thisWeek}" class="${week === thisWeek ? 'on' : ''}">This week</button><button data-act="ts-week" data-week="${addDays(week, 7)}" title="Next week">${I.chevR}</button></div>
+  </div><div class="filters" style="padding:8px 0 0;border:0"></div></header>`;
+  if (!d) return head + (V.error ? loadErrorHtml('the timesheet') : loadingHtml());
+  if (d.weekStart !== week || d.memberId !== memberId) return head + loadingHtml();
+
+  const w = d.week;
+  const locked = !!w || !own || !canLogTime();
+  const hours = {};   // issueId -> date -> hours
+  for (const e of d.entries) (hours[e.issueId] ||= {})[e.date] = e.hours;
+  const ids = [...new Set([...d.issues.map((i) => i.id), ...(own && S.tsExtra?.[week] || [])])];
+  const rows = ids.map((id) => byId('issues', id)).filter(Boolean);
+  const dayTotal = (date) => d.entries.filter((e) => e.date === date).reduce((s, e) => s + e.hours, 0);
+  const rowTotal = (id) => Object.values(hours[id] || {}).reduce((s, h) => s + h, 0);
+  const today = ymd(new Date());
+
+  const banner = [];
+  if (week !== thisWeek) banner.push(`<div class="ts-note">You're looking at ${week < thisWeek ? 'a past' : 'a future'} week. <a href="#/timesheet" data-act="ts-week" data-week="${thisWeek}">Back to this week</a></div>`);
+  if (w?.status === 'approved') banner.push(`<div class="ts-note ok">${I.check} Approved by ${esc(member(w.approvedBy)?.name || 'an admin')} ${relTime(w.approvedAt)}. The hours are locked${isAdmin() ? '' : '; ask an admin if something needs changing'}.</div>`);
+  else if (w?.status === 'submitted') banner.push(`<div class="ts-note warn">Submitted ${relTime(w.submittedAt)}, waiting for an admin to approve it.${own ? ' Withdraw it if you need to change something.' : ''}</div>`);
+  if (!canLogTime()) banner.push(`<div class="ts-note">You have view-only access, so you can't log time.</div>`);
+
+  const pendingCard = isAdmin() && d.pending.length ? `<section class="card attention ts-pending"><h2>Waiting for approval <span class="tag warn">${d.pending.length}</span></h2>
+    <div>${d.pending.map((p) => `<div class="list-row">${avatar(p.memberId, 'sm')}<span style="flex:1"><b>${esc(member(p.memberId)?.name || 'Someone')}</b> <span class="muted">${weekLabel(p.weekStart)} · ${fmtH(p.hours)} h · sent ${relTime(p.submittedAt)}</span></span>
+      <button class="btn ghost sm" data-act="ts-open" data-member="${p.memberId}" data-week="${p.weekStart}">Open</button>
+      <button class="btn primary sm" data-act="ts-approve" data-member="${p.memberId}" data-week="${p.weekStart}">Approve</button></div>`).join('')}</div></section>` : '';
+
+  let actions = '';
+  if (own && canLogTime()) {
+    if (!w) actions = `<button class="btn primary" data-act="ts-submit" data-week="${week}">Submit week</button>`;
+    else if (w.status === 'submitted') actions = `<button class="btn" data-act="ts-withdraw" data-week="${week}">Withdraw</button>`;
+  }
+  if (isAdmin() && w) {
+    actions += w.status === 'submitted' ? `<button class="btn primary" data-act="ts-approve" data-member="${memberId}" data-week="${week}">Approve</button>` : '';
+    actions += `<button class="btn ghost" data-act="ts-reopen" data-member="${memberId}" data-week="${week}">Reopen</button>`;
+  }
+  const status = w ? `<span class="tag ${w.status === 'approved' ? 'ok' : 'warn'}">${w.status === 'approved' ? 'Approved' : 'Submitted'}</span>` : '<span class="tag">Not submitted</span>';
+  const leaveDays = d.days.filter((x) => x.leave).length;
+
+  const th = d.days.map((x, k) => {
+    const dt = parseYmd(x.date), we = k >= 5;
+    return `<th class="${we ? 'we' : ''} ${x.leave ? 'leave' : ''} ${x.date === today ? 'today' : ''}"><div class="ts-dow">${dt.toLocaleDateString(undefined, { weekday: 'short' })}</div><div class="ts-dom">${dt.getDate()}</div>
+      ${we ? '' : `<label class="ts-leave" title="Mark ${dt.toLocaleDateString(undefined, { weekday: 'long' })} as leave"><input type="checkbox" data-ts-leave="${x.date}" ${x.leave ? 'checked' : ''} ${locked ? 'disabled' : ''}>Leave</label>`}</th>`;
+  }).join('');
+  const body = rows.map((i, r) => `<tr>
+      <td class="ts-issue"><a href="#/issue/${issueKey(i)}"><span class="ts-key">${issueKey(i)}</span>${statusIcon(i.status)}<span class="ts-title">${esc(i.title)}</span></a>
+        <div class="ts-sub">${projChip(i) || '<span class="muted">No project</span>'}${i.assigneeId && i.assigneeId !== memberId ? ` <span class="muted">· ${esc(member(i.assigneeId)?.name || '')}</span>` : ''}</div></td>
+      ${d.days.map((x, k) => { const h = hours[i.id]?.[x.date]; return `<td class="${k >= 5 ? 'we' : ''} ${x.leave ? 'leave' : ''}"><input class="ts-cell" inputmode="decimal" autocomplete="off" aria-label="${esc(issueKey(i))} ${x.date}" data-issue="${i.id}" data-date="${x.date}" data-r="${r}" data-c="${k}" value="${h ? fmtH(h) : ''}" ${locked ? 'disabled' : ''}></td>`; }).join('')}
+      <td class="ts-total" data-row-total="${i.id}">${fmtH(rowTotal(i.id)) === '0' ? '' : fmtH(rowTotal(i.id))}</td></tr>`).join('');
+  const foot = `<tr><td class="ts-issue muted">Day total</td>${d.days.map((x, k) => `<td class="${k >= 5 ? 'we' : ''} ${x.leave ? 'leave' : ''}" data-day-total="${x.date}">${dayTotal(x.date) ? fmtH(dayTotal(x.date)) : ''}</td>`).join('')}<td class="ts-total" id="ts-week-total">${fmtH(d.total)}</td></tr>`;
+
+  return head + `
+  <div class="timesheet">
+    ${pendingCard}
+    ${banner.join('')}
+    <div class="ts-bar">
+      <div class="ts-fig"><span class="muted">Logged</span><b id="ts-fig-total">${fmtH(d.total)} h</b></div>
+      <div class="ts-fig"><span class="muted">Leave</span><b>${leaveDays} day${leaveDays === 1 ? '' : 's'}</b></div>
+      <div class="ts-fig"><span class="muted">Status</span>${status}</div>
+      <span class="spacer"></span>
+      ${own && !locked ? `<button class="btn ghost" data-act="ts-add">${I.plus} Add an issue</button>` : ''}${actions}
+    </div>
+    ${rows.length ? `<div class="ts-wrap"><table class="ts-grid">
+      <thead><tr><th class="ts-issue">Issue</th>${th}<th class="ts-total">Total</th></tr></thead>
+      <tbody>${body}</tbody><tfoot>${foot}</tfoot></table></div>
+      ${locked ? '' : '<p class="hint ts-hint">Type hours like 7.5 or 7:30. Enter saves and moves down; arrow keys move between cells. Clear a cell to remove its hours.</p>'}`
+      : `<div class="empty"><h3>Nothing to log yet</h3><p>Issues assigned to ${own ? 'you' : 'them'} show up here.${own && !locked ? ' You can also add any issue.' : ''}</p>${own && !locked ? `<button class="btn primary" data-act="ts-add">${I.plus} Add an issue</button>` : ''}</div>`}
+  </div>`;
+}
+/** Save one cell; the server answers with the whole week, so totals always match the database. */
+async function saveTsCell(input) {
+  const v = parseHours(input.value);
+  const prev = input.dataset.saved ?? input.defaultValue;
+  if (v === null || v < 0 || v > 24) { toast('Hours must be a number from 0 to 24, like 7.5 or 7:30.', true); input.value = prev; return; }
+  const shown = v ? fmtH(v) : '';
+  if (shown === prev) { input.value = shown; return; }
+  input.value = shown; input.classList.add('saving');
+  try {
+    const sheet = await api.call('POST', '/api/timesheet/hours', { issueId: input.dataset.issue, date: input.dataset.date, hours: v });
+    input.dataset.saved = shown;
+    if (V.kind === 'timesheet' && V.data) { V.data = { ...V.data, ...sheet, pending: V.data.pending }; updateTsTotals(); }
+  } catch (e) {
+    input.value = prev; toast('Error: ' + e.message, true);
+  } finally { input.classList.remove('saving'); }
+}
+function updateTsTotals() {
+  const d = V.data; if (!d) return;
+  const sum = (f) => d.entries.filter(f).reduce((s, e) => s + e.hours, 0);
+  $$('[data-row-total]').forEach((el) => { const n = sum((e) => e.issueId === el.dataset.rowTotal); el.textContent = n ? fmtH(n) : ''; });
+  $$('[data-day-total]').forEach((el) => { const n = sum((e) => e.date === el.dataset.dayTotal); el.textContent = n ? fmtH(n) : ''; });
+  const t = $('#ts-week-total'); if (t) t.textContent = fmtH(d.total);
+  const f = $('#ts-fig-total'); if (f) f.textContent = fmtH(d.total) + ' h';
+  const sub = $('.page-sub b'); if (sub) sub.textContent = fmtH(d.total) + ' h';
+}
+function moveTsCell(from, dr, dc) {
+  const r = +from.dataset.r + dr, c = +from.dataset.c + dc;
+  const next = $(`.ts-cell[data-r="${r}"][data-c="${c}"]`);
+  if (next) { next.focus(); next.select(); }
+}
+async function tsAction(path, body, okMsg) {
+  try {
+    const sheet = await api.call('POST', '/api/timesheet/' + path, body);
+    if (okMsg) toast(okMsg);
+    V.sig = null; render();
+    return sheet;
+  } catch (e) { toast('Error: ' + e.message, true); return null; }
+}
+
+// ---------- hours report (TRK-37) ----------
+// "P&L", hours only for now: where the time went for a date range, by project, person or issue.
+const HOUR_RANGES = {
+  'this-week': { label: 'This week', get: () => { const a = mondayOf(null); return [a, addDays(a, 6)]; } },
+  'last-week': { label: 'Last week', get: () => { const a = addDays(mondayOf(null), -7); return [a, addDays(a, 6)]; } },
+  'this-month': { label: 'This month', get: () => { const n = new Date(); return [ymd(new Date(n.getFullYear(), n.getMonth(), 1)), ymd(new Date(n.getFullYear(), n.getMonth() + 1, 0))]; } },
+  'last-month': { label: 'Last month', get: () => { const n = new Date(); return [ymd(new Date(n.getFullYear(), n.getMonth() - 1, 1)), ymd(new Date(n.getFullYear(), n.getMonth(), 0))]; } },
+  'this-year': { label: 'This year', get: () => { const y = new Date().getFullYear(); return [`${y}-01-01`, `${y}-12-31`]; } },
+};
+function hoursRange() {
+  if (S.hours.range === 'custom' && S.hours.from && S.hours.to) return [S.hours.from, S.hours.to];
+  return (HOUR_RANGES[S.hours.range] || HOUR_RANGES['this-month']).get();
+}
+function hoursPage() {
+  const [from, to] = hoursRange();
+  const by = S.hours.by;
+  const d = viewData('hours', `hours:${from}:${to}:${by}`, () => api.call('GET', `/api/hours?from=${from}&to=${to}&by=${by}`));
+  const head = `
+  <header class="page-head"><div class="page-head-row">${navToggle()}
+    <div><h1 class="page-title">Hours</h1><p class="page-sub">Where the time went, from everyone's timesheets.</p></div>
+  </div>
+  <div class="filters">
+    <div class="seg">${Object.entries(HOUR_RANGES).map(([k, r]) => `<button data-act="hours-range" data-range="${k}" class="${S.hours.range === k ? 'on' : ''}">${r.label}</button>`).join('')}</div>
+    <span class="hours-dates"><input type="date" id="hours-from" value="${from}" max="${to}" aria-label="From"> – <input type="date" id="hours-to" value="${to}" min="${from}" aria-label="To"></span>
+    <span class="spacer"></span>
+    <span class="muted" style="font-size:13px">Group by</span>
+    <div class="seg">${[['project', 'Project'], ['member', 'Person'], ['issue', 'Issue']].map(([k, l]) => `<button data-act="hours-by" data-by="${k}" class="${by === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+  </div></header>`;
+  if (!d) return head + (V.error ? loadErrorHtml('the hours') : loadingHtml());
+  if (d.from !== from || d.to !== to || d.by !== by) return head + loadingHtml();
+  const name = (r) => by === 'project' ? (byId('projects', r.key)?.name || 'No project')
+    : by === 'member' ? (member(r.key)?.name || 'Removed person')
+    : `${S.db.meta.teamKey}-${r.number} ${r.title || ''}`;
+  const icon = (r) => by === 'project' ? (byId('projects', r.key) ? dot(byId('projects', r.key).color) : I.projects)
+    : by === 'member' ? avatar(r.key, 'xs') : I.issues;
+  const link = (r) => by === 'project' ? (r.key ? `#/projects/${r.key}` : '') : by === 'issue' ? `#/issue/${S.db.meta.teamKey}-${r.number}` : '';
+  const stat = (label, value, sub) => `<div class="stat"><div class="stat-label">${label}</div><div class="stat-value">${value}</div><div class="stat-sub">${sub}</div></div>`;
+  const pct = d.total ? Math.round((d.approved * 100) / d.total) : 0;
+  const peopleN = by === 'member' ? d.rows.length : Math.max(0, ...d.rows.map((r) => r.people));
+  return head + `
+  <div class="overview">
+    <div class="stats">
+      ${stat('Total hours', fmtH(d.total), `${fmtDue(from)} – ${fmtDue(to)}`)}
+      ${stat('Approved', fmtH(d.approved), d.total ? `${pct}% of the hours` : 'nothing logged')}
+      ${stat('Not approved yet', fmtH(d.total - d.approved), 'still open or waiting for an admin')}
+      ${stat(by === 'member' ? 'People' : 'Most people on one ' + by, peopleN, by === 'member' ? 'logged time' : 'logged time on it')}
+    </div>
+    ${d.rows.length ? `<div class="ov-grid">
+      <section class="card"><div class="card-head"><h2>Hours by ${by === 'member' ? 'person' : by}</h2></div>
+        <table class="hours-table"><thead><tr><th>${by === 'member' ? 'Person' : by === 'project' ? 'Project' : 'Issue'}</th><th>Hours</th><th>Approved</th><th>Share</th><th>${by === 'member' ? 'Issues' : 'People'}</th></tr></thead>
+        <tbody>${d.rows.map((r) => { const l = link(r); const n = `${icon(r)}<span>${esc(name(r))}</span>`; return `<tr>
+          <td class="hn">${l ? `<a href="${l}">${n}</a>` : n}</td><td><b>${fmtH(r.hours)}</b></td><td>${fmtH(r.approved)}</td>
+          <td>${d.total ? Math.round((r.hours * 100) / d.total) : 0}%</td><td>${by === 'member' ? r.issues : r.people}</td></tr>`; }).join('')}</tbody>
+        <tfoot><tr><td>Total</td><td><b>${fmtH(d.total)}</b></td><td>${fmtH(d.approved)}</td><td>100%</td><td></td></tr></tfoot></table></section>
+      <section class="card"><div class="card-head"><h2>Hours per week</h2></div>
+        ${barList(d.weeks.map((x) => ({ name: weekLabel(x.weekStart), icon: '', n: x.hours })), d.total, hoursUnit, fmtH)}</section>
+    </div>` : `<div class="empty"><h3>No hours in this period</h3><p>Hours show up here once people log them on their timesheet.</p>${canLogTime() ? '<a class="btn primary" href="#/timesheet">Open my timesheet</a>' : ''}</div>`}
+  </div>`;
 }
 
 // ---------- projects ----------
@@ -1157,6 +1378,28 @@ const actions = {
     if (m && confirm(`Turn down ${m.name}'s request? Their account request is removed.`)) mutate(() => api.remove('members', m.id), 'Request turned down');
   },
   'load-more': (t) => loadMore(t.dataset.status || ''),
+  // Timesheet and hours report (TRK-37)
+  'ts-week': (t) => { location.hash = t.dataset.week === mondayOf(null) ? '#/timesheet' : '#/timesheet/' + t.dataset.week; },
+  'ts-open': (t) => { S.tsMember = t.dataset.member; location.hash = '#/timesheet/' + t.dataset.week; V.sig = null; render(); },
+  'ts-submit': (t) => {
+    const total = V.data?.total || 0;
+    if (!total && !confirm('No hours are logged this week. Submit it anyway?')) return;
+    tsAction('submit', { week: t.dataset.week }, 'Week submitted for approval');
+  },
+  'ts-withdraw': (t) => tsAction('withdraw', { week: t.dataset.week }, 'Week withdrawn. You can change it again.'),
+  'ts-approve': (t) => tsAction('approve', { memberId: t.dataset.member, week: t.dataset.week }, `Approved ${member(t.dataset.member)?.name || ''}'s week`),
+  'ts-reopen': (t) => { if (confirm('Reopen this week? Its owner can change the hours again and will need to submit it again.')) tsAction('reopen', { memberId: t.dataset.member, week: t.dataset.week }, 'Week reopened'); },
+  'ts-add': async (t) => {
+    const week = V.data?.weekStart; if (!week) return;
+    let found;
+    try { found = await api.issues({ open: true, sort: 'updated', limit: 200 }); } catch (e) { toast('Error: ' + e.message, true); return; }
+    const shown = new Set($$('.ts-cell').map((x) => x.dataset.issue));
+    const items = found.items.filter((i) => !shown.has(i.id)).map((i) => ({ value: i.id, label: `${issueKey(i)} ${i.title}`, icon: statusIcon(i.status) }));
+    if (!items.length) { toast('Every open issue is already on your timesheet.'); return; }
+    openMenu(t, { items, onPick: (id) => { (S.tsExtra[week] ||= []).push(id); render(); setTimeout(() => $(`.ts-cell[data-issue="${id}"]`)?.focus(), 0); } });
+  },
+  'hours-range': (t) => { S.hours.range = t.dataset.range; store('tl-hours-range', S.hours.range); render(); },
+  'hours-by': (t) => { S.hours.by = t.dataset.by; store('tl-hours-by', S.hours.by); render(); },
   retry: () => { V.sig = null; render(); },
   'sign-out': async () => {
     try { await api.call('POST', '/api/auth/logout'); } catch (e) {}
@@ -1197,6 +1440,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); runPalette(S.pal.active); return; }
   }
   if (e.key === 'Escape') {
+    if (tg.classList?.contains('ts-cell')) tg.value = tg.dataset.saved ?? tg.defaultValue;   // cancel the edit; blur then saves nothing
     if (S.menu) closeMenu(); else if (S.modal) closeModal(); else if (S.navOpen) { S.navOpen = false; render(); } else if (typing) tg.blur();
     return;
   }
@@ -1210,6 +1454,15 @@ document.addEventListener('keydown', (e) => {
   if (tg.id === 'd-title' && e.key === 'Enter') { e.preventDefault(); $('#d-desc').focus(); return; }
   if (tg.id === 'new-member' && e.key === 'Enter') { e.preventDefault(); actions['add-member'](); return; }
   if (tg.id === 'new-label' && e.key === 'Enter') { e.preventDefault(); actions['add-label'](); return; }
+  if (tg.classList?.contains('ts-cell')) {
+    // Leaving a cell saves it (focusout), so moving is all these keys need to do
+    const atStart = tg.selectionStart === 0 && tg.selectionEnd === 0, atEnd = tg.selectionStart === tg.value.length;
+    if (e.key === 'Enter') { e.preventDefault(); if (!$(`.ts-cell[data-r="${+tg.dataset.r + 1}"][data-c="${tg.dataset.c}"]`)) tg.blur(); else moveTsCell(tg, e.shiftKey ? -1 : 1, 0); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveTsCell(tg, 1, 0); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); moveTsCell(tg, -1, 0); return; }
+    if (e.key === 'ArrowRight' && atEnd) { e.preventDefault(); moveTsCell(tg, 0, 1); return; }
+    if (e.key === 'ArrowLeft' && atStart) { e.preventDefault(); moveTsCell(tg, 0, -1); return; }
+  }
 
   if (typing || mod || e.altKey || S.modal) return;
   if (e.key === 'c') { e.preventDefault(); if (canEdit()) openNewIssue(); else toast(VIEW_ONLY); }
@@ -1226,6 +1479,7 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('focusout', (e) => {
   const t = e.target;
+  if (t.classList?.contains('ts-cell')) { saveTsCell(t); return; }
   if (t.id === 'f-title') {
     const i = byId('issues', t.dataset.id); const v = t.value.trim();
     if (!i) return;
@@ -1239,6 +1493,19 @@ document.addEventListener('focusout', (e) => {
 
 document.addEventListener('change', (e) => {
   const t = e.target;
+  if (t.dataset.tsLeave) {
+    api.call('POST', '/api/timesheet/leave', { date: t.dataset.tsLeave, leave: t.checked })
+      .then((sheet) => { V.data = { ...V.data, ...sheet }; render(); })
+      .catch((err) => { t.checked = !t.checked; toast('Error: ' + err.message, true); });
+    return;
+  }
+  if (t.id === 'ts-member') { S.tsMember = t.value === me() ? null : t.value; render(); return; }
+  if (t.id === 'hours-from' || t.id === 'hours-to') {
+    const [from, to] = hoursRange();
+    S.hours = { ...S.hours, range: 'custom', from: t.id === 'hours-from' ? t.value || from : from, to: t.id === 'hours-to' ? t.value || to : to };
+    if (S.hours.to < S.hours.from) S.hours.to = S.hours.from;
+    render(); return;
+  }
   if (t.classList.contains('prop-date')) mutate(() => api.update('issues', t.dataset.id, { dueDate: t.value || null }));
   else if (t.id === 'd-due') S.draft.dueDate = t.value || null;
   else if (t.dataset.member) { const v = t.value.trim(); if (v) mutate(() => api.update('members', t.dataset.member, { name: v }), 'Saved'); }
