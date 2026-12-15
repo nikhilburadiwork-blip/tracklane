@@ -63,6 +63,9 @@ On first start the server:
 | `Issues` | issues (`AssigneeId`/`CreatorId` → `Members`, `ProjectId` → `Projects`) |
 | `IssueLabels` | many-to-many link between issues and labels |
 | `Comments` | comments and change history (`IssueId` → `Issues`, cascade delete) |
+| `TimeEntries` | hours per person, issue and day (people and issues with hours can't be deleted) |
+| `TimeLeave` | days a person marked as leave |
+| `TimeWeeks` | submitted and approved weeks (who approved, and when) |
 | `SchemaVersions` | which migration files have run, with a checksum of each and when it ran |
 
 The database enforces the rules itself:
@@ -90,7 +93,10 @@ The app reads through a few small endpoints instead of downloading everything:
 | `GET /api/issues` | one page of issues. Filters: `status`, `priority`, `assignee`, `label`, `project` (comma lists; `none` = not set), `q` (search), `open=1`. Also `groupBy`, `sort=updated`, `offset`, `limit` (50 by default, 200 at most). Returns `items`, `total` and per-group `counts`. |
 | `GET /api/issues/TRK-21/full` | one issue with its comments and history |
 | `GET /api/overview` | the Overview numbers and lists |
-| `GET /api/export` | everything as one JSON file (Settings → Download backup) |
+| `GET /api/timesheet?week=2026-12-14` | one person's week: rows, hours, leave days and whether it's submitted or approved (`&member=` for admins) |
+| `POST /api/timesheet/hours` | save one cell: `{ issueId, date, hours }` (0 removes it). Also `leave`, `submit`, `withdraw`, and for admins `approve`, `reopen` |
+| `GET /api/hours?from=&to=&by=project` | the hours report, grouped by `project`, `member` or `issue` |
+| `GET /api/export` | everything as one JSON file, timesheets included (Settings → Download backup) |
 
 You can open the data in SSMS or Azure Data Studio, or query it directly:
 
@@ -190,6 +196,9 @@ full-text indexes) can't go in a migration; run those by hand.
   | Projects: delete | ✔ | | |
   | Comments: add | ✔ | ✔ | |
   | Comments: delete | any | own only | |
+  | Timesheet: log own hours and leave, submit the week | ✔ | ✔ | |
+  | Timesheet: see anyone's, approve or reopen a week | ✔ | | |
+  | Hours report | ✔ | ✔ | ✔ |
   | Members, roles, passwords, labels, workspace settings | ✔ | | |
 
   Viewers can still change their own password and theme. Rules are enforced by the server on every
@@ -212,6 +221,12 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Filters**: search plus status, priority, assignee, label and project
 - **Issue page**: title and description that save as you type, a properties panel that stays in view, comments and change history
 - **Projects**: status, lead, target date, color, progress bar
+- **Timesheet**: a week grid (Monday to Sunday) of the issues assigned to you, plus any you add.
+  Type hours like `7.5` or `7:30`; each cell saves on its own. Tick **Leave** for days off. **Submit week**
+  sends it to an admin, who approves it (the hours lock) or reopens it. You can withdraw a submitted week
+  until it's approved. Admins see weeks waiting for approval at the top, and can open anyone's timesheet.
+- **Hours** (P&L, hours only for now): total and approved hours for this week, last week, this month,
+  last month, this year or any dates, grouped by project, person or issue, with hours per week.
 - **Settings**: your account and password, workspace name, issue ID prefix, members and their sign-in, labels, theme, backup download
 - **Loads only what's on screen**: lists and board columns load 50 issues at a time and fetch more as you scroll; search, filters, counts and the overview are worked out by the database
 - **Collapsible sidebar** (icon-only mode) with a database connection badge

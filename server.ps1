@@ -349,7 +349,200 @@ WHEN NOT MATCHED THEN INSERT ([Key], [Value]) VALUES (s.[Key], s.[Value]);
 function Get-State {
   $s = [ordered]@{ meta = (Get-Meta) }
   foreach ($col in $Schema.Keys) { $s[$col] = Get-Items $col }
+  # Timesheets (TRK-37), so the backup download really holds everything
+  $s['timeEntries'] = @(foreach ($r in (Invoke-Sql 'SELECT MemberId, IssueId, WorkDate, Hours FROM dbo.TimeEntries ORDER BY WorkDate, MemberId')) {
+    [ordered]@{ memberId = $r['MemberId']; issueId = $r['IssueId']; date = $r['WorkDate']; hours = [double]$r['Hours'] } })
+  $s['timeLeave'] = @(foreach ($r in (Invoke-Sql 'SELECT MemberId, LeaveDate FROM dbo.TimeLeave ORDER BY LeaveDate')) { [ordered]@{ memberId = $r['MemberId']; date = $r['LeaveDate'] } })
+  $s['timeWeeks'] = @(foreach ($r in (Invoke-Sql 'SELECT * FROM dbo.TimeWeeks ORDER BY WeekStart')) {
+    [ordered]@{ memberId = $r['MemberId']; weekStart = $r['WeekStart']; status = $r['Status']; submittedAt = $r['SubmittedAt']; approvedBy = $r['ApprovedBy']; approvedAt = $r['ApprovedAt'] } })
   return $s
+}
+
+# ---------- timesheets and hours report (TRK-37) ----------
+# Weeks run Monday to Sunday. Hours are saved one cell (person + issue + day) at a time.
+# A submitted week can be withdrawn by its owner; an approved week is locked until an admin reopens it.
+function Get-WeekStart([string]$Text) {
+  $d = [datetime]::Today
+  if ($Text) {
+    $parsed = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact($Text, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$parsed)) { return $null }
+    $d = $parsed
+  }
+  $d.Date.AddDays(-(([int]$d.DayOfWeek + 6) % 7))
+}
+function Read-Date([string]$Text) {
+  $parsed = [datetime]::MinValue
+  if ([datetime]::TryParseExact([string]$Text, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$parsed)) { return $parsed.Date }
+  return $null
+}
+# Adds up one field of a list of dictionaries (Measure-Object can't read dictionary keys).
+function Get-Sum($List, [string]$Field) { $t = 0.0; foreach ($x in $List) { $t += [double]$x[$Field] }; [Math]::Round($t, 2) }
+function Get-WeekState([string]$MemberId, [datetime]$Monday, [switch]$Lock) {
+  $hint = if ($Lock) { ' WITH (UPDLOCK, HOLDLOCK)' } else { '' }
+  $r = Invoke-Sql "SELECT * FROM dbo.TimeWeeks$hint WHERE MemberId = @M AND WeekStart = @W" @{ M = $MemberId; W = $Monday }
+  if (-not $r.Count) { return $null }
+  [ordered]@{ status = $r[0]['Status']; submittedAt = $r[0]['SubmittedAt']; approvedBy = $r[0]['ApprovedBy']; approvedAt = $r[0]['ApprovedAt'] }
+}
+function Get-Timesheet([string]$MemberId, [datetime]$Monday) {
+  $p = @{ M = $MemberId; A = $Monday; B = $Monday.AddDays(6) }
+  $entries = @(foreach ($r in (Invoke-Sql 'SELECT IssueId, WorkDate, Hours FROM dbo.TimeEntries WHERE MemberId = @M AND WorkDate BETWEEN @A AND @B' $p)) {
+    [ordered]@{ issueId = $r['IssueId']; date = $r['WorkDate']; hours = [double]$r['Hours'] } })
+  $leave = @(foreach ($r in (Invoke-Sql 'SELECT LeaveDate FROM dbo.TimeLeave WHERE MemberId = @M AND LeaveDate BETWEEN @A AND @B' $p)) { $r['LeaveDate'] })
+  # Rows: everything with hours this week, plus open issues assigned to this person
+  $issues = [System.Collections.Generic.List[object]]::new()
+  foreach ($r in (Invoke-Sql @'
+SELECT i.* FROM dbo.Issues i
+WHERE i.Id IN (SELECT IssueId FROM dbo.TimeEntries WHERE MemberId = @M AND WorkDate BETWEEN @A AND @B)
+   OR (i.AssigneeId = @M AND i.Status NOT IN ('done', 'canceled'))
+ORDER BY CASE i.Priority WHEN 0 THEN 5 ELSE i.Priority END, i.Number
+'@ $p)) { $issues.Add((ConvertTo-Item 'issues' $r)) }
+  [ordered]@{
+    weekStart = $Monday.ToString('yyyy-MM-dd'); memberId = $MemberId
+    days = @(0..6 | ForEach-Object { $d = $Monday.AddDays($_).ToString('yyyy-MM-dd'); [ordered]@{ date = $d; leave = ($leave -contains $d) } })
+    entries = $entries; issues = $issues; week = (Get-WeekState $MemberId $Monday)
+    total = [double](Get-Sum $entries 'hours')
+  }
+}
+# Hours for a date range, grouped by project, person or issue. Everyone can see it (Viewers too).
+function Get-HoursReport([datetime]$From, [datetime]$To, [string]$By) {
+  $key = @{ project = 'i.ProjectId'; member = 't.MemberId'; issue = 't.IssueId' }[$By]
+  if (-not $key) { $By = 'project'; $key = 'i.ProjectId' }
+  $rows = @(foreach ($r in (Invoke-Sql @"
+SELECT $key AS k, SUM(t.Hours) AS hours,
+  SUM(CASE WHEN w.Status = 'approved' THEN t.Hours ELSE 0 END) AS approved,
+  COUNT(DISTINCT t.MemberId) AS people, COUNT(DISTINCT t.IssueId) AS issues
+FROM dbo.TimeEntries t
+JOIN dbo.Issues i ON i.Id = t.IssueId
+LEFT JOIN dbo.TimeWeeks w ON w.MemberId = t.MemberId AND w.WeekStart = DATEADD(day, -(DATEDIFF(day, '19000101', t.WorkDate) % 7), t.WorkDate)
+WHERE t.WorkDate BETWEEN @A AND @B
+GROUP BY $key
+ORDER BY SUM(t.Hours) DESC
+"@ @{ A = $From; B = $To })) {
+    [ordered]@{ key = $r['k']; hours = [double]$r['hours']; approved = [double]$r['approved']; people = [int]$r['people']; issues = [int]$r['issues'] } })
+  if ($By -eq 'issue' -and $rows.Count) {
+    # The issue rows need titles and numbers; the app has projects and people already
+    $p = @{}; $in = Add-InList $p 'i' @($rows | ForEach-Object { $_.key })
+    $info = @{}; foreach ($r in (Invoke-Sql "SELECT Id, Number, Title, ProjectId FROM dbo.Issues WHERE Id IN ($in)" $p)) { $info[$r['Id']] = $r }
+    foreach ($row in $rows) { $i = $info[$row.key]; if ($i) { $row['number'] = $i['Number']; $row['title'] = $i['Title']; $row['projectId'] = $i['ProjectId'] } }
+  }
+  $weeks = @(foreach ($r in (Invoke-Sql @'
+SELECT DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate) AS wk, SUM(Hours) AS hours
+FROM dbo.TimeEntries WHERE WorkDate BETWEEN @A AND @B
+GROUP BY DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate) ORDER BY wk
+'@ @{ A = $From; B = $To })) { [ordered]@{ weekStart = $r['wk']; hours = [double]$r['hours'] } })
+  [ordered]@{
+    from = $From.ToString('yyyy-MM-dd'); to = $To.ToString('yyyy-MM-dd'); by = $By; rows = $rows; weeks = $weeks
+    total = [double](Get-Sum $rows 'hours')
+    approved = [double](Get-Sum $rows 'approved')
+  }
+}
+# Admins: weeks waiting for approval.
+function Get-PendingWeeks {
+  @(foreach ($r in (Invoke-Sql @'
+SELECT w.MemberId, w.WeekStart, w.SubmittedAt,
+  (SELECT ISNULL(SUM(t.Hours), 0) FROM dbo.TimeEntries t WHERE t.MemberId = w.MemberId AND t.WorkDate BETWEEN w.WeekStart AND DATEADD(day, 6, w.WeekStart)) AS hours
+FROM dbo.TimeWeeks w WHERE w.Status = 'submitted' ORDER BY w.WeekStart, w.SubmittedAt
+'@)) { [ordered]@{ memberId = $r['MemberId']; weekStart = $r['WeekStart']; submittedAt = $r['SubmittedAt']; hours = [double]$r['hours'] } })
+}
+# GET /api/timesheet?week=&member=   GET /api/timesheet/pending   POST /api/timesheet/{hours|leave|submit|withdraw|approve|reopen}
+function Invoke-Timesheet([string]$Method, [string]$Action, $qs, $b, $User) {
+  $admin = $User.role -eq 'admin'
+  if ($Method -eq 'GET') {
+    if ($Action -eq 'pending') {
+      if (-not $admin) { return New-Result 403 @{ error = 'Only admins approve timesheets.' } }
+      return New-Result 200 @{ weeks = @(Get-PendingWeeks) }
+    }
+    if ($Action) { return New-Result 404 @{ error = 'Not found' } }
+    $monday = Get-WeekStart ([string]$qs['week'])
+    if (-not $monday) { return New-Result 400 @{ error = 'Week must be a date like 2026-12-14.' } }
+    $member = [string]$qs['member']; if (-not $member) { $member = $User.id }
+    if ($member -ne $User.id -and -not $admin) { return New-Result 403 @{ error = 'You can only see your own timesheet.' } }
+    if (-not (Get-Item 'members' $member)) { return New-Result 404 @{ error = 'Person not found' } }
+    return New-Result 200 (Get-Timesheet $member $monday)
+  }
+  if ($Method -ne 'POST') { return New-Result 405 @{ error = 'Method not allowed' } }
+  if ($User.role -notin 'admin', 'member') { return New-Result 403 @{ error = 'Viewers can look but not make changes. Ask an admin for Member access.' } }
+
+  switch ($Action) {
+    { $_ -in 'hours', 'leave' } {
+      $date = Read-Date $b['date']
+      if (-not $date) { return New-Result 400 @{ error = 'Date must look like 2026-12-14.' } }
+      $monday = Get-WeekStart $date.ToString('yyyy-MM-dd')
+      if ($Action -eq 'hours') {
+        $issue = Get-Item 'issues' ([string]$b['issueId'])
+        if (-not $issue) { return New-Result 400 @{ error = 'Issue not found.' } }
+        $hours = 0.0
+        if (-not [double]::TryParse([string]$b['hours'], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$hours) -or $hours -lt 0 -or $hours -gt 24) {
+          return New-Result 400 @{ error = 'Hours must be a number from 0 to 24.' }
+        }
+        $hours = [Math]::Round($hours, 2)
+      }
+      $res = Use-Tx {
+        $w = Get-WeekState $User.id $monday -Lock
+        if ($w) {
+          $msg = if ($w.status -eq 'approved') { 'This week is approved, so its hours are locked. Ask an admin to reopen it.' } else { 'This week is submitted. Withdraw it first to make changes.' }
+          return New-Result 409 @{ error = $msg }
+        }
+        $p = @{ M = $User.id; D = $date; N = (Get-Now) }
+        if ($Action -eq 'leave') {
+          if ($b['leave']) { Invoke-Sql 'IF NOT EXISTS (SELECT 1 FROM dbo.TimeLeave WHERE MemberId = @M AND LeaveDate = @D) INSERT INTO dbo.TimeLeave (MemberId, LeaveDate) VALUES (@M, @D)' $p -NonQuery }
+          else { Invoke-Sql 'DELETE FROM dbo.TimeLeave WHERE MemberId = @M AND LeaveDate = @D' $p -NonQuery }
+          return $null
+        }
+        $p['I'] = $issue['id']; $p['H'] = [decimal]$hours
+        $others = [double](Invoke-Sql 'SELECT ISNULL(SUM(Hours), 0) FROM dbo.TimeEntries WITH (UPDLOCK, HOLDLOCK) WHERE MemberId = @M AND WorkDate = @D AND IssueId <> @I' $p -Scalar)
+        if ($others + $hours -gt 24) { return New-Result 400 @{ error = "That makes $($others + $hours) hours on $($date.ToString('ddd d MMM')). A day has 24 at most." } }
+        if ($hours -eq 0) { Invoke-Sql 'DELETE FROM dbo.TimeEntries WHERE MemberId = @M AND WorkDate = @D AND IssueId = @I' $p -NonQuery }
+        else {
+          Invoke-Sql @'
+UPDATE dbo.TimeEntries SET Hours = @H, UpdatedAt = @N WHERE MemberId = @M AND WorkDate = @D AND IssueId = @I
+IF @@ROWCOUNT = 0 INSERT INTO dbo.TimeEntries (MemberId, IssueId, WorkDate, Hours, UpdatedAt) VALUES (@M, @I, @D, @H, @N)
+'@ $p -NonQuery
+        }
+        return $null
+      }
+      if ($res) { return $res }
+      return New-Result 200 (Get-Timesheet $User.id $monday)
+    }
+    { $_ -in 'submit', 'withdraw' } {
+      $monday = Get-WeekStart ([string]$b['week'])
+      if (-not $monday) { return New-Result 400 @{ error = 'Week must be a date like 2026-12-14.' } }
+      $res = Use-Tx {
+        $w = Get-WeekState $User.id $monday -Lock
+        if ($Action -eq 'submit') {
+          if ($w) { return New-Result 409 @{ error = "This week is already $($w.status)." } }
+          Invoke-Sql "INSERT INTO dbo.TimeWeeks (MemberId, WeekStart, Status, SubmittedAt) VALUES (@M, @W, 'submitted', @N)" @{ M = $User.id; W = $monday; N = (Get-Now) } -NonQuery
+        }
+        else {
+          if (-not $w -or $w.status -ne 'submitted') { return New-Result 409 @{ error = $(if ($w) { 'This week is approved. Ask an admin to reopen it.' } else { "This week isn't submitted." }) } }
+          Invoke-Sql 'DELETE FROM dbo.TimeWeeks WHERE MemberId = @M AND WeekStart = @W' @{ M = $User.id; W = $monday } -NonQuery
+        }
+        return $null
+      }
+      if ($res) { return $res }
+      return New-Result 200 (Get-Timesheet $User.id $monday)
+    }
+    { $_ -in 'approve', 'reopen' } {
+      if (-not $admin) { return New-Result 403 @{ error = 'Only admins can approve or reopen timesheets.' } }
+      $monday = Get-WeekStart ([string]$b['week'])
+      if (-not $monday) { return New-Result 400 @{ error = 'Week must be a date like 2026-12-14.' } }
+      $member = [string]$b['memberId']
+      if (-not (Get-Item 'members' $member)) { return New-Result 404 @{ error = 'Person not found' } }
+      $res = Use-Tx {
+        $w = Get-WeekState $member $monday -Lock
+        if (-not $w) { return New-Result 409 @{ error = "That week hasn't been submitted." } }
+        if ($Action -eq 'approve') {
+          if ($w.status -eq 'approved') { return New-Result 409 @{ error = 'That week is already approved.' } }
+          Invoke-Sql "UPDATE dbo.TimeWeeks SET Status = 'approved', ApprovedBy = @A, ApprovedAt = @N WHERE MemberId = @M AND WeekStart = @W" @{ M = $member; W = $monday; A = $User.id; N = (Get-Now) } -NonQuery
+        }
+        else { Invoke-Sql 'DELETE FROM dbo.TimeWeeks WHERE MemberId = @M AND WeekStart = @W' @{ M = $member; W = $monday } -NonQuery }
+        return $null
+      }
+      if ($res) { return $res }
+      return New-Result 200 (Get-Timesheet $member $monday)
+    }
+  }
+  return New-Result 404 @{ error = 'Not found' }
 }
 
 # ---------- paged reads (TRK-22) ----------
@@ -974,6 +1167,16 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
     if ($col -eq 'members' -and $id -eq $User.id) {
       return New-Result 400 @{ error = "You can't remove yourself." }
     }
+    # Logged hours are history the hours report depends on, so they block deleting (TRK-37)
+    if ($col -in 'issues', 'members') {
+      $field = if ($col -eq 'issues') { 'IssueId' } else { 'MemberId' }
+      $logged = [double](Invoke-Sql "SELECT ISNULL(SUM(Hours), 0) FROM dbo.TimeEntries WHERE $field = @Id" @{ Id = $id } -Scalar)
+      if ($logged -gt 0) {
+        $msg = if ($col -eq 'issues') { "This issue has $logged hours logged on it, so it can't be deleted. Mark it Canceled instead." }
+               else { "This person has $logged hours logged, so they can't be removed. Deactivate them instead." }
+        return New-Result 400 @{ error = $msg }
+      }
+    }
     Use-Tx {
       if ($col -eq 'projects') { Invoke-Sql 'UPDATE dbo.Issues SET ProjectId = NULL WHERE ProjectId = @Id' @{ Id = $id } -NonQuery }
       if ($col -eq 'members') {
@@ -981,7 +1184,8 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
             'UPDATE dbo.Issues SET AssigneeId = NULL WHERE AssigneeId = @Id',
             'UPDATE dbo.Issues SET CreatorId = NULL WHERE CreatorId = @Id',
             'UPDATE dbo.Projects SET LeadId = NULL WHERE LeadId = @Id',
-            'UPDATE dbo.Comments SET AuthorId = NULL WHERE AuthorId = @Id')) {
+            'UPDATE dbo.Comments SET AuthorId = NULL WHERE AuthorId = @Id',
+            'UPDATE dbo.TimeWeeks SET ApprovedBy = NULL WHERE ApprovedBy = @Id')) {
           Invoke-Sql $sql @{ Id = $id } -NonQuery
         }
       }
@@ -1005,6 +1209,11 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
 #   GET    /api/export           everything, as one JSON file (Download backup)
 #   PATCH  /api/meta             workspace settings (admin)
 #   POST   /api/members/{id}/password   set a temporary password (admin)
+#   GET    /api/timesheet        one person's week: ?week=YYYY-MM-DD&member= (others: admin only)
+#   GET    /api/timesheet/pending       weeks waiting for approval (admin)
+#   POST   /api/timesheet/{hours|leave|submit|withdraw}   change your own week
+#   POST   /api/timesheet/{approve|reopen}                 admin
+#   GET    /api/hours            hours report: ?from=&to=&by=project|member|issue
 #   GET    /api/{collection}
 #   POST   /api/{collection}
 #   GET    /api/{collection}/{id}
@@ -1091,6 +1300,17 @@ function Invoke-Api($ctx, [string[]]$parts) {
       Invoke-Sql 'DELETE FROM dbo.Sessions WHERE MemberId = @Id' @{ Id = $target['id'] } -NonQuery
     } | Out-Null
     return Send-Json $ctx 200 (Get-Item 'members' $target['id'])
+  }
+  if ($parts[1] -eq 'timesheet' -and $parts.Count -le 3) {
+    $b = if ($method -eq 'POST') { Read-Body $req } else { @{} }
+    $r = Invoke-Timesheet $method $(if ($parts.Count -eq 3) { $parts[2] } else { '' }) $req.QueryString $b $user
+    return Send-Json $ctx $r.Status $r.Body
+  }
+  if ($parts[1] -eq 'hours' -and $parts.Count -eq 2 -and $method -eq 'GET') {
+    $from = Read-Date $req.QueryString['from']; $to = Read-Date $req.QueryString['to']
+    if (-not $from -or -not $to -or $to -lt $from) { return Send-Json $ctx 400 @{ error = 'Give from and to dates like 2026-12-01, with to on or after from.' } }
+    if (($to - $from).TotalDays -gt 400) { return Send-Json $ctx 400 @{ error = 'Choose a range of about a year or less.' } }
+    return Send-Json $ctx 200 (Get-HoursReport $from $to ([string]$req.QueryString['by']))
   }
   if ($parts.Count -gt 3) { return Send-Json $ctx 404 @{ error = 'Not found' } }
 
