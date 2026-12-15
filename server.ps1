@@ -41,6 +41,7 @@ $EditableMeta = @('workspace', 'teamKey', 'allowSignup')           # what admins
 $MaxPendingSignups = 25                                            # sign-ups waiting for approval, in total...
 $SignupsPerHour    = 10                                            # ...and per address per hour (TRK-34)
 $Signups      = [hashtable]::Synchronized(@{})                      # address -> recent sign-up times, shared by all worker threads
+$WorkdayHours = 8                                                  # a normal day, used to suggest timesheet hours (TRK-38)
 $SessionDays  = 7
 $MaxFailures  = 5                                                  # wrong passwords before a username is locked...
 $LockMinutes  = 5                                                  # ...for this long
@@ -436,6 +437,51 @@ GROUP BY DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate) ORDE
     approved = [double](Get-Sum $rows 'approved')
   }
 }
+# Suggested hours for the empty days of a week, from what the person did in Ticker (TRK-38).
+# Each status change, comment or issue created counts as one touch on that issue that day. A past
+# or current weekday with no hours, not marked as leave, gets a normal day split across the
+# issues touched, by touches, in quarter hours. Nothing is saved: the person accepts or ignores it.
+function Get-TimeSuggestions([string]$MemberId, [datetime]$Monday) {
+  $sheet = Get-Timesheet $MemberId $Monday
+  if ($sheet.week) { return [ordered]@{ weekStart = $sheet.weekStart; items = @(); issues = @() } }
+  $start = [DateTimeOffset]::new($Monday).ToUnixTimeMilliseconds()
+  $end = [DateTimeOffset]::new($Monday.AddDays(7)).ToUnixTimeMilliseconds()
+  $p = @{ M = $MemberId; A = $start; B = $end }
+  $touches = [System.Collections.Generic.List[object]]::new()
+  foreach ($r in (Invoke-Sql 'SELECT IssueId, CreatedAt, Kind, Field FROM dbo.Comments WHERE AuthorId = @M AND CreatedAt >= @A AND CreatedAt < @B' $p)) {
+    $touches.Add(@{ issue = $r['IssueId']; at = [int64]$r['CreatedAt']; what = $(if ($r['Kind'] -eq 'comment') { 'comment' } elseif ($r['Field'] -eq 'status') { 'status change' } else { 'change' }) })
+  }
+  foreach ($r in (Invoke-Sql 'SELECT Id, CreatedAt FROM dbo.Issues WHERE CreatorId = @M AND CreatedAt >= @A AND CreatedAt < @B' $p)) {
+    $touches.Add(@{ issue = $r['Id']; at = [int64]$r['CreatedAt']; what = 'created' })
+  }
+  $logged = @{}; foreach ($e in $sheet.entries) { $logged[$e.date] = $true }
+  $leave = @{}; foreach ($d in $sheet.days) { if ($d.leave) { $leave[$d.date] = $true } }
+  $today = [datetime]::Today.ToString('yyyy-MM-dd')
+  $items = [System.Collections.Generic.List[object]]::new()
+  foreach ($day in ($touches | Group-Object { [DateTimeOffset]::FromUnixTimeMilliseconds($_.at).LocalDateTime.ToString('yyyy-MM-dd') })) {
+    $date = $day.Name
+    $dow = [int]([datetime]::ParseExact($date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)).DayOfWeek
+    if ($dow -in 0, 6 -or $date -gt $today -or $logged[$date] -or $leave[$date]) { continue }
+    # Split the day in quarter hours by touches (largest remainder, so it always adds up)
+    $byIssue = @($day.Group | Group-Object { $_.issue } | Sort-Object Count -Descending)
+    $quarters = $WorkdayHours * 4; $all = ($byIssue | Measure-Object Count -Sum).Sum
+    $shares = foreach ($g in $byIssue) { $exact = $quarters * $g.Count / $all; [pscustomobject]@{ g = $g; q = [Math]::Floor($exact); rest = $exact - [Math]::Floor($exact) } }
+    $left = $quarters - ($shares | Measure-Object q -Sum).Sum
+    foreach ($s in ($shares | Sort-Object rest -Descending | Select-Object -First ([int]$left))) { $s.q++ }
+    foreach ($s in $shares) {
+      if ($s.q -le 0) { continue }
+      $why = ($s.g.Group | Group-Object { $_.what } | ForEach-Object { "$($_.Count) $($_.Name)$(if ($_.Count -gt 1 -and $_.Name -ne 'created') { 's' })" }) -join ', '
+      $items.Add([ordered]@{ issueId = $s.g.Name; date = $date; hours = $s.q / 4; reason = $why })
+    }
+  }
+  # Issues that aren't rows on the timesheet yet come along so the app can show them
+  $have = @{}; foreach ($i in $sheet.issues) { $have[$i['id']] = $true }
+  $extra = [System.Collections.Generic.List[object]]::new()
+  foreach ($id in @($items | ForEach-Object { $_.issueId } | Select-Object -Unique)) {
+    if (-not $have[$id]) { $i = Get-Item 'issues' $id; if ($i) { $extra.Add($i) } }
+  }
+  [ordered]@{ weekStart = $sheet.weekStart; items = @($items); issues = @($extra) }
+}
 # Admins: weeks waiting for approval.
 function Get-PendingWeeks {
   @(foreach ($r in (Invoke-Sql @'
@@ -451,6 +497,11 @@ function Invoke-Timesheet([string]$Method, [string]$Action, $qs, $b, $User) {
     if ($Action -eq 'pending') {
       if (-not $admin) { return New-Result 403 @{ error = 'Only admins approve timesheets.' } }
       return New-Result 200 @{ weeks = @(Get-PendingWeeks) }
+    }
+    if ($Action -eq 'suggest') {
+      $monday = Get-WeekStart ([string]$qs['week'])
+      if (-not $monday) { return New-Result 400 @{ error = 'Week must be a date like 2026-12-14.' } }
+      return New-Result 200 (Get-TimeSuggestions $User.id $monday)
     }
     if ($Action) { return New-Result 404 @{ error = 'Not found' } }
     $monday = Get-WeekStart ([string]$qs['week'])
@@ -503,6 +554,37 @@ IF @@ROWCOUNT = 0 INSERT INTO dbo.TimeEntries (MemberId, IssueId, WorkDate, Hour
       }
       if ($res) { return $res }
       return New-Result 200 (Get-Timesheet $User.id $monday)
+    }
+    'fill' {
+      # Save accepted suggestions in one go (TRK-38). Cells that already have hours are left alone.
+      $monday = Get-WeekStart ([string]$b['week'])
+      if (-not $monday) { return New-Result 400 @{ error = 'Week must be a date like 2026-12-14.' } }
+      $items = @($b['items']); if (-not $items.Count -or $items.Count -gt 200) { return New-Result 400 @{ error = 'Nothing to save.' } }
+      # A plain loop, not @(...): 'return' inside @(...) would only leave the brackets, not the request
+      $clean = [System.Collections.Generic.List[hashtable]]::new()
+      foreach ($it in $items) {
+        $date = Read-Date $it['date']; $h = 0.0
+        if (-not $date -or $date -lt $monday -or $date -gt $monday.AddDays(6)) { return New-Result 400 @{ error = 'Every suggestion must be in this week.' } }
+        if (-not [double]::TryParse([string]$it['hours'], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$h) -or $h -le 0 -or $h -gt 24) { return New-Result 400 @{ error = 'Hours must be more than 0 and at most 24.' } }
+        if (-not (Get-Item 'issues' ([string]$it['issueId']))) { return New-Result 400 @{ error = 'Issue not found.' } }
+        $clean.Add(@{ I = [string]$it['issueId']; D = $date; H = [decimal][Math]::Round($h, 2) })
+      }
+      $saved = @{ n = 0 }   # the transaction block runs in its own scope
+      $res = Use-Tx {
+        if (Get-WeekState $User.id $monday -Lock) { return New-Result 409 @{ error = 'This week is submitted or approved. Withdraw it (or ask an admin to reopen it) first.' } }
+        foreach ($c in $clean) {
+          $p = @{ M = $User.id; I = $c.I; D = $c.D; H = $c.H; N = (Get-Now) }
+          if ([int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.TimeEntries WITH (UPDLOCK, HOLDLOCK) WHERE MemberId = @M AND WorkDate = @D AND IssueId = @I' $p -Scalar)) { continue }
+          $day = [double](Invoke-Sql 'SELECT ISNULL(SUM(Hours), 0) FROM dbo.TimeEntries WITH (UPDLOCK, HOLDLOCK) WHERE MemberId = @M AND WorkDate = @D' $p -Scalar)
+          if ($day + [double]$c.H -gt 24) { return New-Result 400 @{ error = "That would make more than 24 hours on $($c.D.ToString('ddd d MMM'))." } }
+          Invoke-Sql 'INSERT INTO dbo.TimeEntries (MemberId, IssueId, WorkDate, Hours, UpdatedAt) VALUES (@M, @I, @D, @H, @N)' $p -NonQuery
+          $saved.n++
+        }
+        return $null
+      }
+      if ($res) { return $res }
+      $sheet = Get-Timesheet $User.id $monday; $sheet['saved'] = $saved.n
+      return New-Result 200 $sheet
     }
     { $_ -in 'submit', 'withdraw' } {
       $monday = Get-WeekStart ([string]$b['week'])
@@ -1211,7 +1293,8 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
 #   POST   /api/members/{id}/password   set a temporary password (admin)
 #   GET    /api/timesheet        one person's week: ?week=YYYY-MM-DD&member= (others: admin only)
 #   GET    /api/timesheet/pending       weeks waiting for approval (admin)
-#   POST   /api/timesheet/{hours|leave|submit|withdraw}   change your own week
+#   GET    /api/timesheet/suggest?week=    suggested hours from your activity (TRK-38)
+#   POST   /api/timesheet/{hours|leave|fill|submit|withdraw}   change your own week
 #   POST   /api/timesheet/{approve|reopen}                 admin
 #   GET    /api/hours            hours report: ?from=&to=&by=project|member|issue
 #   GET    /api/{collection}

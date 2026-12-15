@@ -94,7 +94,8 @@ The app reads through a few small endpoints instead of downloading everything:
 | `GET /api/issues/TRK-21/full` | one issue with its comments and history |
 | `GET /api/overview` | the Overview numbers and lists |
 | `GET /api/timesheet?week=2026-12-14` | one person's week: rows, hours, leave days and whether it's submitted or approved (`&member=` for admins) |
-| `POST /api/timesheet/hours` | save one cell: `{ issueId, date, hours }` (0 removes it). Also `leave`, `submit`, `withdraw`, and for admins `approve`, `reopen` |
+| `POST /api/timesheet/hours` | save one cell: `{ issueId, date, hours }` (0 removes it). Also `leave`, `fill` (accepted suggestions), `submit`, `withdraw`, and for admins `approve`, `reopen` |
+| `GET /api/timesheet/suggest?week=2026-12-14` | suggested hours for your empty days, from your activity that week |
 | `GET /api/hours?from=&to=&by=project` | the hours report, grouped by `project`, `member` or `issue` |
 | `GET /api/export` | everything as one JSON file, timesheets included (Settings → Download backup) |
 
@@ -225,6 +226,9 @@ full-text indexes) can't go in a migration; run those by hand.
   Type hours like `7.5` or `7:30`; each cell saves on its own. Tick **Leave** for days off. **Submit week**
   sends it to an admin, who approves it (the hours lock) or reopens it. You can withdraw a submitted week
   until it's approved. Admins see weeks waiting for approval at the top, and can open anyone's timesheet.
+  **Suggest hours** fills empty past weekdays from what you did in Ticker that day (status changes,
+  comments, issues you created): a normal 8-hour day is split across those issues by how much you did
+  on each. Suggestions show faintly until you **Accept** them, and never overwrite hours you typed.
 - **Hours** (P&L, hours only for now): total and approved hours for this week, last week, this month,
   last month, this year or any dates, grouped by project, person or issue, with hours per week.
 - **Settings**: your account and password, workspace name, issue ID prefix, members and their sign-in, labels, theme, backup download
