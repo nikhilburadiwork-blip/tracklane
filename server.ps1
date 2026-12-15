@@ -447,6 +447,33 @@ GROUP BY DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate) ORDE
     approved = [double](Get-Sum $rows 'approved')
   }
 }
+# Ticker tape (TRK-41): the latest things that happened, newest first, from the last 30 days:
+# issues created, status changes (closed, canceled, moved) and hours logged (one item per person, issue and day).
+function Get-Tape([int]$Limit = 25) {
+  $since = (Get-Now) - 30L * 86400000
+  $items = foreach ($r in (Invoke-Sql @'
+SELECT TOP (@N) * FROM (
+  SELECT c.CreatedAt AS At, c.AuthorId AS MemberId,
+         CASE c.ToValue WHEN 'done' THEN 'closed' WHEN 'canceled' THEN 'canceled' ELSE 'moved' END AS Kind,
+         c.ToValue AS ToStatus, CAST(NULL AS decimal(6, 2)) AS Hours, i.Number, i.Title
+  FROM dbo.Comments c JOIN dbo.Issues i ON i.Id = c.IssueId
+  WHERE c.Kind = 'activity' AND c.Field = 'status' AND c.CreatedAt >= @S
+  UNION ALL
+  SELECT i.CreatedAt, i.CreatorId, 'created', NULL, NULL, i.Number, i.Title FROM dbo.Issues i WHERE i.CreatedAt >= @S
+  UNION ALL
+  SELECT MAX(t.UpdatedAt), t.MemberId, 'hours', NULL, SUM(t.Hours), i.Number, i.Title
+  FROM dbo.TimeEntries t JOIN dbo.Issues i ON i.Id = t.IssueId
+  WHERE t.UpdatedAt >= @S
+  GROUP BY t.MemberId, t.IssueId, t.WorkDate, i.Number, i.Title
+) x ORDER BY At DESC, Number DESC
+'@ @{ N = $Limit; S = $since })) {
+    $o = [ordered]@{ at = [long]$r['At']; memberId = $r['MemberId']; kind = $r['Kind']; number = [int]$r['Number']; title = $r['Title'] }
+    if ($r['Kind'] -eq 'moved') { $o.to = $r['ToStatus'] }
+    if ($r['Kind'] -eq 'hours') { $o.hours = [double]$r['Hours'] }
+    $o
+  }
+  [ordered]@{ items = @($items); at = (Get-Now) }
+}
 # Burnout radar (TRK-40, admins only): everyone's hours for the last few weeks, flagging long runs of
 # long weeks and long stretches without leave. The current week counts only once it's already long.
 function Get-BurnoutRadar {
@@ -1513,6 +1540,7 @@ function Invoke-Api($ctx, [string[]]$parts) {
   if ($parts[1] -eq 'estimates' -and $parts.Count -eq 2 -and $method -eq 'GET') {
     return Send-Json $ctx 200 (Get-EstimateReport ([string]$req.QueryString['by']))
   }
+  if ($parts[1] -eq 'tape' -and $parts.Count -eq 2 -and $method -eq 'GET') { return Send-Json $ctx 200 (Get-Tape) }
   if ($parts[1] -eq 'workload' -and $parts.Count -eq 2 -and $method -eq 'GET') {
     if ($user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = 'Only admins can see the workload radar.' } }
     return Send-Json $ctx 200 (Get-BurnoutRadar)
