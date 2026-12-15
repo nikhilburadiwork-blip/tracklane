@@ -100,6 +100,7 @@ The app reads through a few small endpoints instead of downloading everything:
 | `GET /api/estimates?by=project` | done issues with an estimate: estimated vs actual hours, grouped by `project` or `label`, plus the biggest overruns |
 | `GET /api/workload` | admins only: everyone's hours for the last 8 weeks, long-week streaks, last leave day and any flags |
 | `GET /api/tape` | the latest 25 things that happened in the last 30 days: issues created, moved, closed or canceled, and hours logged |
+| `GET /api/recap?week=2026-12-14` | one person's week: issues closed and created, comments, hours by day and issue, biggest win, streaks (`&member=` for admins) |
 | `GET /api/export` | everything as one JSON file, timesheets included (Settings → Download backup) |
 
 You can open the data in SSMS or Azure Data Studio, or query it directly:
@@ -243,6 +244,10 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Workload radar** (admins only): quietly flags anyone logging more than 45 h a week for 3 weeks
   running, or with no leave for 90 days. Flagged people show in a "Worth a check-in" card on the
   Overview; the Hours page has everyone's last 8 weeks. The limits are settings at the top of `server.ps1`.
+- **Your week** (weekly recap): issues you closed, hours logged against last week, issues created, comments,
+  your biggest win (the highest-priority issue you closed) and streaks: weeks of on-time timesheets (submitted
+  by the following Monday) and weeks in a row closing issues. From Friday the Overview says it's ready.
+  Browse back through earlier weeks; admins can look at anyone's.
 - **Ticker tape**: a thin strip across the top that scrolls through what just happened (issues created,
   moved, closed or canceled, and hours logged). It updates every 30 seconds, pauses when you point at it,
   and each item opens its issue. Hide it with the × or in Settings; the choice is per person.

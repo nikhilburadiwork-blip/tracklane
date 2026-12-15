@@ -382,6 +382,7 @@ function page(r) {
     case 'settings': return settingsPage();
     case 'timesheet': return timesheetPage(r.arg);
     case 'hours': return hoursPage();
+    case 'recap': return recapPage(r.arg);
     default: return notFound('Page not found');
   }
 }
@@ -417,6 +418,7 @@ function sidebar(r) {
       ${nav('#/projects', I.projects, 'Projects', r.name === 'projects' && !r.arg)}
       ${canLogTime() || isAdmin() ? nav('#/timesheet', I.clock, 'Timesheet', r.name === 'timesheet') : ''}
       ${nav('#/hours', I.chart, 'Hours', r.name === 'hours')}
+      ${nav('#/recap', I.spark, 'Your week', r.name === 'recap')}
     </nav>
     <div class="nav-label">Active projects</div>
     <nav class="nav-group">
@@ -941,6 +943,70 @@ function drawPalette() {
 function runPalette(ix) { const it = S.pal?.items[ix]; if (!it) return; closeModal(); it.run(); }
 
 // ---------- overview ----------
+// ---------- weekly recap (TRK-42) ----------
+// "Your week in Ticker": what you closed, the hours, your biggest win and your streaks. Ready from Friday.
+const recapSeenKey = (week) => `tl-recap-${me()}-${week}`;
+/** Overview banner, Friday to Sunday, until you open the recap or dismiss it. */
+function recapBanner() {
+  const week = mondayOf(null);
+  if (![5, 6, 0].includes(new Date().getDay())) return '';   // Friday, Saturday, Sunday
+  if (load(recapSeenKey(week), '') === '1') return '';
+  return `<div class="recap-banner">${I.spark}<span><b>Your week in Ticker is ready.</b> What you closed, your hours and your streaks.</span>
+    <a class="btn sm primary" href="#/recap">See your week</a><button class="ib sm" data-act="recap-dismiss" title="Dismiss" aria-label="Dismiss">${I.x}</button></div>`;
+}
+function recapPage(weekArg) {
+  const thisWeek = mondayOf(null);
+  let week = mondayOf(weekArg && /^\d{4}-\d{2}-\d{2}$/.test(weekArg) ? weekArg : null);
+  if (week > thisWeek) week = thisWeek;
+  const memberId = isAdmin() && S.recapMember ? S.recapMember : me();
+  const own = memberId === me();
+  const d = viewData('recap', `recap:${memberId}:${week}`, () => api.call('GET', `/api/recap?week=${week}&member=${encodeURIComponent(memberId)}`));
+  if (own && week === thisWeek && d?.ready) store(recapSeenKey(week), '1');
+  const who = member(memberId);
+  const pickWho = isAdmin()
+    ? `<select class="ts-who" id="recap-member" title="Whose week">${people().filter((m) => m.role !== 'viewer' || m.id === memberId).map((m) => `<option value="${m.id}" ${m.id === memberId ? 'selected' : ''}>${esc(m.name)}${m.id === me() ? ' (you)' : ''}</option>`).join('')}</select>` : '';
+  const head = `
+  <header class="page-head"><div class="page-head-row">${navToggle()}
+    <div><h1 class="page-title hero">${own ? 'Your week' : esc(who?.name || 'Someone') + "'s week"} in Ticker</h1><p class="page-sub">${weekLabel(week)}</p></div>
+    <span class="spacer"></span>${pickWho}
+    <div class="seg ts-weeknav"><button data-act="recap-week" data-week="${addDays(week, -7)}" title="Previous week">${I.chevL}</button><button data-act="recap-week" data-week="${thisWeek}" class="${week === thisWeek ? 'on' : ''}">This week</button><button data-act="recap-week" data-week="${addDays(week, 7)}" title="Next week" ${week >= thisWeek ? 'disabled' : ''}>${I.chevR}</button></div>
+  </div></header>`;
+  if (!d) return head + (V.error ? loadErrorHtml('the recap') : loadingHtml());
+  if (d.week !== week || d.memberId !== memberId) return head + loadingHtml();
+  const key = (n) => `${S.db.meta.teamKey}-${n}`;
+  const link = (i, extra = '') => `<a class="recap-issue" href="#/issue/${key(i.number)}"><span class="mono">${key(i.number)}</span><span class="t">${esc(i.title)}</span>${extra}</a>`;
+  const diff = d.hours - d.lastWeekHours;
+  const stat = (label, value, sub) => `<div class="stat"><div class="stat-label">${label}</div><div class="stat-value">${value}</div><div class="stat-sub">${sub}</div></div>`;
+  const quiet = !d.closed.length && !d.hours && !d.created && !d.comments;
+  const streak = (n, one, many, none) => `<div class="streak ${n ? 'on' : ''}"><span class="streak-n">${n}</span><span>${n ? (n === 1 ? one : many) : none}</span></div>`;
+  return head + `
+  <div class="overview recap">
+    ${!d.ready ? `<div class="ts-note">${own ? 'Your' : 'This'} recap is ready on Friday. Here's how the week is going so far.</div>` : ''}
+    <div class="stats">
+      ${stat('Issues closed', d.closed.length, d.closed.length ? (d.closed.length === 1 ? 'one done' : 'done and dusted') : 'none this week')}
+      ${stat('Hours logged', fmtH(d.hours), d.lastWeekHours || d.hours ? `${diff === 0 ? 'same as' : `${fmtH(Math.abs(diff))} h ${diff > 0 ? 'more than' : 'less than'}`} last week` : 'nothing logged')}
+      ${stat('Issues created', d.created, 'new this week')}
+      ${stat('Comments', d.comments, d.leaveDays ? `${d.leaveDays} day${d.leaveDays === 1 ? '' : 's'} of leave too` : 'written this week')}
+    </div>
+    ${quiet ? `<div class="empty"><h3>A quiet week</h3><p>Nothing closed or logged ${own ? 'by you ' : ''}this week${d.leaveDays ? `, with ${d.leaveDays} day${d.leaveDays === 1 ? '' : 's'} of leave` : ''}.</p></div>` : ''}
+    <div class="ov-grid">
+      <section class="card recap-win"><div class="card-head"><h2>Biggest win</h2></div>
+        ${d.win ? `<div class="win">${statusIcon('done')}<div>${link(d.win)}<div class="win-why">${esc(d.win.why)}${d.win.priority ? ` · ${esc(PRIORITIES.find((p) => p.id === d.win.priority)?.name || '')} priority` : ''}</div></div></div>`
+          : '<div class="empty-sm">Close an issue and your biggest one shows up here.</div>'}</section>
+      <section class="card"><div class="card-head"><h2>Streaks</h2></div>
+        <div class="streaks">
+          ${streak(d.streaks.onTime, 'week of on-time timesheets', 'weeks of on-time timesheets in a row', 'No on-time timesheet streak yet: submit by Monday to start one')}
+          ${streak(d.streaks.closing, 'week closing issues', 'weeks in a row closing issues', 'Close an issue this week to start a streak')}
+        </div></section>
+      <section class="card"><div class="card-head"><h2>Closed this week</h2></div>
+        ${d.closed.length ? `<div class="recap-list">${d.closed.map((i) => link(i, i.hours ? `<span class="muted">${fmtH(i.hours)} h</span>` : '')).join('')}</div>` : '<div class="empty-sm">Nothing closed this week.</div>'}</section>
+      <section class="card"><div class="card-head"><h2>Hours by day</h2>${own && canLogTime() ? `<a class="link" href="#/timesheet${week === thisWeek ? '' : '/' + week}">Timesheet</a>` : ''}</div>
+        ${barList(d.days.map((x) => ({ name: parseYmd(x.date).toLocaleDateString(undefined, { weekday: 'long' }), icon: '', n: x.hours })), d.hours, hoursUnit, fmtH)}
+        ${d.topIssues.length ? `<h3 class="est-h3">Most time on</h3><div class="recap-list">${d.topIssues.map((i) => link(i, `<span class="muted">${fmtH(i.hours)} h</span>`)).join('')}</div>` : ''}</section>
+    </div>
+  </div>`;
+}
+
 // ---------- workload radar (TRK-40, admins only) ----------
 const LONG_WEEK = 45;
 /** Tiny weekly bars, one per week; weeks over the limit are drawn in the warning color. */
@@ -1003,6 +1069,7 @@ function overviewPage() {
       ${stat(statusIcon('done'), 'Completed', doneWeek, 'in the last 7 days', '#/issues')}
       ${stat(I.cal, 'Overdue', overdue, overdue ? 'past their due date' : 'nothing overdue', '#/issues', true)}
     </div>
+    ${recapBanner()}
     ${watchCard(o.watch)}
     <div class="ov-grid">
       <section class="card"><div class="card-head"><h2>Assigned to you</h2><a class="link" href="#/my-issues">View all</a></div>
@@ -1536,6 +1603,8 @@ const actions = {
   },
   'hours-range': (t) => { S.hours.range = t.dataset.range; store('tl-hours-range', S.hours.range); render(); },
   'hours-by': (t) => { S.hours.by = t.dataset.by; store('tl-hours-by', S.hours.by); render(); },
+  'recap-week': (t) => { if (t.disabled) return; location.hash = t.dataset.week === mondayOf(null) ? '#/recap' : '#/recap/' + t.dataset.week; },
+  'recap-dismiss': () => { store(recapSeenKey(mondayOf(null)), '1'); render(); },
   'tape-off': () => { setTape(false); toast('Ticker tape hidden. You can turn it back on in Settings.'); if (parseRoute().name === 'settings') render(); },
   'tape-toggle': (t) => { setTape(!S.tape); render(); },
   'est-by': (t) => { S.hours.estBy = t.dataset.by; store('tl-est-by', S.hours.estBy); render(); },
@@ -1640,6 +1709,7 @@ document.addEventListener('change', (e) => {
     return;
   }
   if (t.id === 'ts-member') { S.tsMember = t.value === me() ? null : t.value; render(); return; }
+  if (t.id === 'recap-member') { S.recapMember = t.value === me() ? null : t.value; render(); return; }
   if (t.id === 'hours-from' || t.id === 'hours-to') {
     const [from, to] = hoursRange();
     S.hours = { ...S.hours, range: 'custom', from: t.id === 'hours-from' ? t.value || from : from, to: t.id === 'hours-to' ? t.value || to : to };

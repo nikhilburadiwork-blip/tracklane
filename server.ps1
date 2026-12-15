@@ -447,6 +447,73 @@ GROUP BY DATEADD(day, -(DATEDIFF(day, '19000101', WorkDate) % 7), WorkDate) ORDE
     approved = [double](Get-Sum $rows 'approved')
   }
 }
+# Weekly recap (TRK-42): one person's week in Ticker. Weeks are Monday to Sunday in local time.
+function ConvertTo-Ms([datetime]$Local) { [DateTimeOffset]::new($Local).ToUnixTimeMilliseconds() }
+function Get-Recap([string]$MemberId, [datetime]$Monday) {
+  $today = [datetime]::Today
+  $a = ConvertTo-Ms $Monday; $b = ConvertTo-Ms $Monday.AddDays(7)
+  $p = @{ M = $MemberId; A = $a; B = $b; D1 = $Monday; D7 = $Monday.AddDays(6) }
+  # Closed = moved to Done this week, by them or while assigned to them, and still Done
+  $closed = @(foreach ($r in (Invoke-Sql @'
+SELECT i.Id, i.Number, i.Title, i.Priority, i.EstimateHours, MAX(c.CreatedAt) AS At,
+       (SELECT ISNULL(SUM(t.Hours), 0) FROM dbo.TimeEntries t WHERE t.IssueId = i.Id) AS Hours
+FROM dbo.Comments c JOIN dbo.Issues i ON i.Id = c.IssueId
+WHERE c.Kind = 'activity' AND c.Field = 'status' AND c.ToValue = 'done' AND c.CreatedAt >= @A AND c.CreatedAt < @B
+  AND (c.AuthorId = @M OR i.AssigneeId = @M) AND i.Status = 'done'
+GROUP BY i.Id, i.Number, i.Title, i.Priority, i.EstimateHours
+'@ $p)) {
+    [ordered]@{ id = $r['Id']; number = [int]$r['Number']; title = $r['Title']; priority = [int]$r['Priority']; estimate = $(if ($r['EstimateHours'] -is [DBNull] -or $null -eq $r['EstimateHours']) { $null } else { [double]$r['EstimateHours'] }); hours = [double]$r['Hours']; at = [long]$r['At'] }
+  })
+  $closed = @($closed | Sort-Object @{ e = { if ($_.priority -eq 0) { 5 } else { $_.priority } } }, @{ e = { $_.hours }; Descending = $true }, @{ e = { $_.at } })
+  $win = $null
+  if ($closed.Count) {
+    $w = $closed[0]
+    $why = switch ($w.priority) { 1 { 'the most urgent thing you closed' } 2 { 'a high-priority issue, done' } default { if ($w.hours) { "$($w.hours) h of work, finished" } else { 'closed this week' } } }
+    $win = [ordered]@{ id = $w.id; number = $w.number; title = $w.title; priority = $w.priority; hours = $w.hours; why = $why }
+  }
+  $created = [int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.Issues WHERE CreatorId = @M AND CreatedAt >= @A AND CreatedAt < @B' $p -Scalar)
+  $comments = [int](Invoke-Sql "SELECT COUNT(*) FROM dbo.Comments WHERE Kind = 'comment' AND AuthorId = @M AND CreatedAt >= @A AND CreatedAt < @B" $p -Scalar)
+  $byDay = [ordered]@{}; foreach ($k in 0..6) { $byDay[$Monday.AddDays($k).ToString('yyyy-MM-dd')] = 0.0 }
+  foreach ($r in (Invoke-Sql 'SELECT WorkDate, SUM(Hours) AS h FROM dbo.TimeEntries WHERE MemberId = @M AND WorkDate BETWEEN @D1 AND @D7 GROUP BY WorkDate' $p)) { $byDay[$r['WorkDate']] = [double]$r['h'] }
+  $top = @(foreach ($r in (Invoke-Sql @'
+SELECT TOP 3 i.Id, i.Number, i.Title, SUM(t.Hours) AS h FROM dbo.TimeEntries t JOIN dbo.Issues i ON i.Id = t.IssueId
+WHERE t.MemberId = @M AND t.WorkDate BETWEEN @D1 AND @D7 GROUP BY i.Id, i.Number, i.Title ORDER BY SUM(t.Hours) DESC, i.Number
+'@ $p)) { [ordered]@{ id = $r['Id']; number = [int]$r['Number']; title = $r['Title']; hours = [double]$r['h'] } })
+  $lastWeek = [double](Invoke-Sql 'SELECT ISNULL(SUM(Hours), 0) FROM dbo.TimeEntries WHERE MemberId = @M AND WorkDate BETWEEN @X AND @Y' @{ M = $MemberId; X = $Monday.AddDays(-7); Y = $Monday.AddDays(-1) } -Scalar)
+  $leave = [int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.TimeLeave WHERE MemberId = @M AND LeaveDate BETWEEN @D1 AND @D7' $p -Scalar)
+
+  # Streaks, counted back from this week. A week that isn't over yet only counts if it already qualifies.
+  # On time = submitted by the end of the following Monday.
+  $sub = @{}; foreach ($r in (Invoke-Sql 'SELECT WeekStart, SubmittedAt FROM dbo.TimeWeeks WHERE MemberId = @M AND WeekStart <= @D1' $p)) { $sub[$r['WeekStart']] = [long]$r['SubmittedAt'] }
+  $closedWeeks = @{}
+  foreach ($r in (Invoke-Sql @'
+SELECT c.CreatedAt FROM dbo.Comments c JOIN dbo.Issues i ON i.Id = c.IssueId
+WHERE c.Kind = 'activity' AND c.Field = 'status' AND c.ToValue = 'done' AND c.CreatedAt >= @Z AND c.CreatedAt < @B AND (c.AuthorId = @M OR i.AssigneeId = @M)
+'@ @{ M = $MemberId; B = $b; Z = (ConvertTo-Ms $Monday.AddDays(-7 * 104)) })) {
+    $d = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$r['CreatedAt']).LocalDateTime
+    $closedWeeks[(Get-WeekStart $d.ToString('yyyy-MM-dd')).ToString('yyyy-MM-dd')] = $true
+  }
+  $streak = { param($test)
+    $n = 0
+    for ($k = 0; $k -lt 104; $k++) {
+      $wk = $Monday.AddDays(-7 * $k)
+      $ok = & $test $wk
+      if ($ok) { $n++ } elseif ($k -eq 0 -and $wk.AddDays(7) -gt $today) { continue } else { break }
+    }
+    $n
+  }
+  $onTime = & $streak { param($wk) $s = $sub[$wk.ToString('yyyy-MM-dd')]; $null -ne $s -and $s -lt (ConvertTo-Ms $wk.AddDays(8)) }
+  $closing = & $streak { param($wk) $closedWeeks.ContainsKey($wk.ToString('yyyy-MM-dd')) }
+
+  [ordered]@{
+    week = $Monday.ToString('yyyy-MM-dd'); memberId = $MemberId
+    ready = ($today -ge $Monday.AddDays(4))   # from Friday
+    closed = $closed; created = $created; comments = $comments
+    hours = [double](($byDay.Values | Measure-Object -Sum).Sum); lastWeekHours = $lastWeek
+    days = @(foreach ($k in $byDay.Keys) { [ordered]@{ date = $k; hours = $byDay[$k] } }); topIssues = $top; leaveDays = $leave
+    win = $win; streaks = [ordered]@{ onTime = $onTime; closing = $closing }
+  }
+}
 # Ticker tape (TRK-41): the latest things that happened, newest first, from the last 30 days:
 # issues created, status changes (closed, canceled, moved) and hours logged (one item per person, issue and day).
 function Get-Tape([int]$Limit = 25) {
@@ -1541,6 +1608,16 @@ function Invoke-Api($ctx, [string[]]$parts) {
     return Send-Json $ctx 200 (Get-EstimateReport ([string]$req.QueryString['by']))
   }
   if ($parts[1] -eq 'tape' -and $parts.Count -eq 2 -and $method -eq 'GET') { return Send-Json $ctx 200 (Get-Tape) }
+  if ($parts[1] -eq 'recap' -and $parts.Count -eq 2 -and $method -eq 'GET') {
+    $monday = Get-WeekStart ([string]$req.QueryString['week'])
+    if (-not $monday) { return Send-Json $ctx 400 @{ error = 'Week must look like 2026-12-14.' } }
+    if ($monday -gt [datetime]::Today) { return Send-Json $ctx 400 @{ error = "That week hasn't started yet." } }
+    $who = [string]$req.QueryString['member']
+    if (-not $who) { $who = $user.id }
+    elseif ($who -ne $user.id -and $user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = "Only admins can see someone else's recap." } }
+    if (-not (Get-Item 'members' $who)) { return Send-Json $ctx 404 @{ error = 'Person not found.' } }
+    return Send-Json $ctx 200 (Get-Recap $who $monday)
+  }
   if ($parts[1] -eq 'workload' -and $parts.Count -eq 2 -and $method -eq 'GET') {
     if ($user.role -ne 'admin') { return Send-Json $ctx 403 @{ error = 'Only admins can see the workload radar.' } }
     return Send-Json $ctx 200 (Get-BurnoutRadar)
