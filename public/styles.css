@@ -587,3 +587,35 @@ table.conflict tbody th { color: var(--muted); font-weight: 500; width: 90px; }
 .workload-table td.hn { display: table-cell; white-space: nowrap; }
 .workload-table td.hn > * { vertical-align: middle; }
 .workload-table td.hn .av { display: inline-grid; margin-right: 8px; }
+
+/* ---------- ticker tape (TRK-41) ---------- */
+#tape { display: flex; align-items: center; height: 30px; border-bottom: 1px solid var(--border); background: var(--sidebar); font-size: 12.5px; color: var(--muted); overflow: hidden; }
+#tape[hidden] { display: none; }
+body.has-tape #app { height: calc(100vh - 31px); height: calc(100dvh - 31px); }
+.tape-label { display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; height: 100%; flex: none; font-weight: 600; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--text); border-right: 1px solid var(--border); }
+.tape-label i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: tape-pulse 2s ease-in-out infinite; }
+.tape-view { flex: 1; min-width: 0; overflow: hidden; height: 100%; display: flex; align-items: center; -webkit-mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); }
+.tape-track { display: flex; width: max-content; animation: tape-scroll var(--tape-secs, 60s) linear infinite; }
+.tape-view:hover .tape-track, .tape-view:focus-within .tape-track { animation-play-state: paused; }
+.tape-run { display: flex; align-items: center; flex: none; padding-right: 14px; }
+.tape-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: var(--muted); padding: 0 4px; border-radius: 5px; line-height: 22px; }
+.tape-item:hover { background: var(--hover); color: var(--text); }
+.tape-item svg { width: 13px; height: 13px; flex: none; }
+.tape-item b { color: var(--text); font-weight: 500; }
+.tape-key { color: var(--faint); font-variant-numeric: tabular-nums; }
+.tape-title { color: var(--text); max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.tape-when { color: var(--faint); margin-left: 2px; }
+.tape-sep { color: var(--faint); padding: 0 10px; }
+.tape-quiet { padding: 0 12px; white-space: nowrap; }
+.tape-x { flex: none; width: 30px; height: 100%; display: grid; place-items: center; color: var(--faint); border-left: 1px solid var(--border); }
+.tape-x:hover { color: var(--text); background: var(--hover); }
+.tape-x svg { width: 12px; height: 12px; }
+.tape-setting { margin-top: 14px; align-items: flex-start; gap: 10px; }
+@keyframes tape-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+@keyframes tape-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) {
+  .tape-track { animation: none; }
+  .tape-run[aria-hidden] { display: none; }
+  .tape-view { overflow-x: auto; -webkit-mask-image: none; mask-image: none; }
+  .tape-label i { animation: none; }
+}

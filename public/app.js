@@ -283,6 +283,7 @@ async function mutate(fn, okMsg) {
     await refreshView();
     render();
     if (okMsg) toast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
+    if (S.tape) refreshTape();   // your own change shows up on the tape straight away
     return r ?? true;
   } catch (e) {
     if (!e.quiet) toast('Error: ' + e.message, true);
@@ -1393,7 +1394,8 @@ function settingsPage() {
       <div>${S.db.labels.map((l) => `<div class="list-row">${dot(l.color)}<span style="flex:1">${esc(l.name)}</span><span class="muted">${useCount(l.id)} issues</span>${admin ? `<button class="ib sm" data-act="delete-label" data-id="${l.id}" title="Delete label">${I.trash}</button>` : ''}</div>`).join('')}</div>
       ${admin ? `<div class="add-row"><input type="color" id="new-label-color" value="#8e6fd8" title="Label color"><input type="text" id="new-label" placeholder="Label name"><button class="btn" data-act="add-label">${I.plus} Add label</button></div>` : ''}</section>
     <section class="card"><h2>Appearance</h2><p>Choose how Ticker looks on this device.</p>
-      <div class="seg">${[['system', I.monitor, 'System'], ['light', I.sun, 'Light'], ['dark', I.moon, 'Dark']].map(([k, ic, n]) => `<button class="${S.theme === k ? 'on' : ''}" data-act="theme" data-theme="${k}">${ic}${n}</button>`).join('')}</div></section>
+      <div class="seg">${[['system', I.monitor, 'System'], ['light', I.sun, 'Light'], ['dark', I.moon, 'Dark']].map(([k, ic, n]) => `<button class="${S.theme === k ? 'on' : ''}" data-act="theme" data-theme="${k}">${ic}${n}</button>`).join('')}</div>
+      <label class="check-row tape-setting"><input type="checkbox" data-act="tape-toggle" ${S.tape ? 'checked' : ''}><span><b>Ticker tape</b><br><span class="muted">A thin strip at the top with what just happened: issues created, moved or closed, and hours logged.</span></span></label></section>
     <section class="card"><h2>Data</h2>
       <p>${S.health?.ok
         ? `Stored in <b>${esc(S.health.engine)}</b> on <code>${esc(S.health.server)}</code>, database <code>${esc(S.health.database)}</code> (version ${esc(S.health.version)}).`
@@ -1534,6 +1536,8 @@ const actions = {
   },
   'hours-range': (t) => { S.hours.range = t.dataset.range; store('tl-hours-range', S.hours.range); render(); },
   'hours-by': (t) => { S.hours.by = t.dataset.by; store('tl-hours-by', S.hours.by); render(); },
+  'tape-off': () => { setTape(false); toast('Ticker tape hidden. You can turn it back on in Settings.'); if (parseRoute().name === 'settings') render(); },
+  'tape-toggle': (t) => { setTape(!S.tape); render(); },
   'est-by': (t) => { S.hours.estBy = t.dataset.by; store('tl-est-by', S.hours.estBy); render(); },
   retry: () => { V.sig = null; render(); },
   'sign-out': async () => {
@@ -1711,7 +1715,7 @@ const AUTH_COPY = {
             intro: 'An admin approves new accounts. You can sign in once yours is approved.' },
 };
 function authScreen(mode, notice = '') {
-  S.db = null; closeModal(); closeMenu();
+  S.db = null; closeModal(); closeMenu(); clearTimeout(tapeTimer); drawTape([]);
   Object.assign(V, { sig: null, kind: null, data: null, error: null, loader: null }); V.seq++;   // nothing from the last session
   issueCache.clear();
   const c = AUTH_COPY[mode];
@@ -1800,6 +1804,58 @@ function openSetPassword(m) {
   $('#tp-input').focus();
 }
 
+// ---------- ticker tape (TRK-41) ----------
+// A thin strip above everything with what just happened. Lives outside #app so redraws don't restart it.
+const TAPE_EVERY = 30000;
+let tapeTimer = null, tapeSig = '';
+/** "Mo moved TRK-4 Fix login to In Progress": verb before the issue, anything after it. */
+function tapeItem(t) {
+  const key = `${S.db?.meta.teamKey || 'TRK'}-${t.number}`;
+  const who = member(t.memberId)?.name || 'Someone';
+  const [verb, after, icon] =
+      t.kind === 'closed'   ? ['closed', '', statusIcon('done')]
+    : t.kind === 'canceled' ? ['canceled', '', statusIcon('canceled')]
+    : t.kind === 'created'  ? ['created', '', I.plus]
+    : t.kind === 'hours'    ? [`logged ${fmtH(t.hours)} h on`, '', I.clock]
+    : ['moved', `to ${STATUSES.find((s) => s.id === t.to)?.name || t.to}`, statusIcon(t.to)];
+  const tip = `${who} ${verb} ${key} ${t.title}${after ? ' ' + after : ''} · ${relTime(t.at)}`;
+  return `<a class="tape-item k-${t.kind}" href="#/issue/${key}" title="${esc(tip)}">${icon}<b>${esc(who.split(' ')[0])}</b> ${esc(verb)}
+    <span class="tape-key">${key}</span><span class="tape-title">${esc(t.title)}</span>${after ? `<span>${esc(after)}</span>` : ''}<span class="tape-when">${relTime(t.at)}</span></a>`;
+}
+function drawTape(items) {
+  const el = $('#tape');
+  const on = S.tape && !!S.user && !!S.db;
+  document.body.classList.toggle('has-tape', on);
+  el.hidden = !on;
+  if (!on) { el.innerHTML = ''; tapeSig = ''; return; }
+  const sig = JSON.stringify(items.map((t) => [t.at, t.kind, t.number, t.hours]));
+  if (sig === tapeSig && el.innerHTML) {   // same news: just refresh the "5m ago" bits, keep it scrolling
+    el.querySelectorAll('.tape-when').forEach((w, n) => { const t = items[n % items.length]; if (t) w.textContent = relTime(t.at); });
+    return;
+  }
+  tapeSig = sig;
+  const row = items.map(tapeItem).join('<span class="tape-sep" aria-hidden="true">·</span>');
+  el.innerHTML = `<span class="tape-label"><i></i>Live</span>
+    <div class="tape-view" aria-live="off">${items.length
+      ? `<div class="tape-track" style="--tape-secs:${Math.max(30, items.length * 7)}s"><div class="tape-run">${row}</div><div class="tape-run" aria-hidden="true">${row}</div></div>`
+      : '<span class="tape-quiet">Nothing has happened in the last 30 days. Changes will show up here as they happen.</span>'}</div>
+    <button class="tape-x" data-act="tape-off" title="Hide the ticker tape (turn it back on in Settings)" aria-label="Hide the ticker tape">${I.x || '×'}</button>`;
+}
+async function refreshTape() {
+  clearTimeout(tapeTimer);
+  if (!S.tape || !S.user) return drawTape([]);
+  if (!document.hidden) {
+    try { const r = await api.call('GET', '/api/tape'); S.tapeItems = r.items; drawTape(r.items); } catch (e) { /* keep the last news */ }
+  }
+  tapeTimer = setTimeout(refreshTape, TAPE_EVERY);
+}
+const tapeKey = () => `tl-tape-${S.user?.id || ''}`;   // per person, even on a shared computer
+function setTape(on) {
+  S.tape = on; store(tapeKey(), on ? undefined : '0');
+  if (on) refreshTape(); else { clearTimeout(tapeTimer); drawTape([]); }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.tape && S.user && S.db) refreshTape(); });
+
 // ---------- boot ----------
 let watching = false;
 async function start() {
@@ -1822,6 +1878,7 @@ async function start() {
   catch (e) { if (e.status !== 401) { toast('Error: ' + e.message, true); setTimeout(start, 5000); } return; }
   if (!location.hash || location.hash === '#') history.replaceState(null, '', '#/overview');
   render();
+  S.tape = load(tapeKey(), '1') !== '0'; refreshTape();
   await refreshHealth();
   if (!watching) { watching = true; watchHealth(); }
 }
