@@ -706,6 +706,36 @@ IF @@ROWCOUNT = 0 INSERT INTO dbo.TimeEntries (MemberId, IssueId, WorkDate, Hour
       if ($res) { return $res }
       return New-Result 200 (Get-Timesheet $User.id $monday)
     }
+    'add' {
+      # Focus mode (TRK-43): add time to a cell instead of replacing it. Returns the cell's new total.
+      $date = Read-Date $b['date']
+      if (-not $date) { return New-Result 400 @{ error = 'Date must look like 2026-12-14.' } }
+      $monday = Get-WeekStart $date.ToString('yyyy-MM-dd')
+      $issue = Get-Item 'issues' ([string]$b['issueId'])
+      if (-not $issue) { return New-Result 400 @{ error = 'Issue not found.' } }
+      $hours = 0.0
+      if (-not [double]::TryParse([string]$b['hours'], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$hours) -or $hours -le 0 -or $hours -gt 24) {
+        return New-Result 400 @{ error = 'Hours must be more than 0 and at most 24.' }
+      }
+      $hours = [Math]::Round($hours, 2)
+      $res = Use-Tx {
+        $w = Get-WeekState $User.id $monday -Lock
+        if ($w) {
+          $msg = if ($w.status -eq 'approved') { 'That week is approved, so its hours are locked. Ask an admin to reopen it.' } else { 'That week is submitted. Withdraw it first, then log the time.' }
+          return New-Result 409 @{ error = $msg }
+        }
+        $p = @{ M = $User.id; D = $date; I = $issue['id']; H = [decimal]$hours; N = (Get-Now) }
+        $day = [double](Invoke-Sql 'SELECT ISNULL(SUM(Hours), 0) FROM dbo.TimeEntries WITH (UPDLOCK, HOLDLOCK) WHERE MemberId = @M AND WorkDate = @D' $p -Scalar)
+        if ($day + $hours -gt 24) { return New-Result 400 @{ error = "That makes $($day + $hours) hours on $($date.ToString('ddd d MMM')). A day has 24 at most." } }
+        Invoke-Sql @'
+UPDATE dbo.TimeEntries SET Hours = Hours + @H, UpdatedAt = @N WHERE MemberId = @M AND WorkDate = @D AND IssueId = @I
+IF @@ROWCOUNT = 0 INSERT INTO dbo.TimeEntries (MemberId, IssueId, WorkDate, Hours, UpdatedAt) VALUES (@M, @I, @D, @H, @N)
+'@ $p -NonQuery
+        $cell = [double](Invoke-Sql 'SELECT Hours FROM dbo.TimeEntries WHERE MemberId = @M AND WorkDate = @D AND IssueId = @I' $p -Scalar)
+        return New-Result 200 @{ added = $hours; hours = $cell; dayTotal = $day + $hours; date = $date.ToString('yyyy-MM-dd'); issueId = $issue['id'] }
+      }
+      return $res
+    }
     'fill' {
       # Save accepted suggestions in one go (TRK-38). Cells that already have hours are left alone.
       $monday = Get-WeekStart ([string]$b['week'])

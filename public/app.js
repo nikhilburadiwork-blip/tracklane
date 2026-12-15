@@ -685,6 +685,9 @@ function issuePage(key) {
   <header class="page-head slim"><div class="page-head-row">${navToggle()}
     <nav class="crumbs"><a href="#/issues">Issues</a>${proj ? `${I.chevR}<a href="#/projects/${proj.id}">${esc(proj.name)}</a>` : ''}${I.chevR}<span class="cur">${issueKey(iss)}</span></nav>
     <span class="spacer"></span>
+    ${canLogTime() ? (S.focus?.issueId === iss.id
+      ? `<button class="btn sm focus-btn on" data-act="focus-open">${I.clock}<span class="btn-t">Focusing</span></button>`
+      : `<button class="btn sm focus-btn" data-act="focus-start" data-id="${iss.id}" title="Work on just this issue with a timer; the time goes into your timesheet">${I.clock}<span class="btn-t">Focus</span></button>`) : ''}
     <button class="btn ghost sm" data-act="copy-link">${I.link}<span class="btn-t">Copy link</span></button>
     <button class="btn ghost sm danger" data-act="delete-issue" data-id="${iss.id}">${I.trash}<span class="btn-t">Delete</span></button>
   </div></header>
@@ -1603,6 +1606,14 @@ const actions = {
   },
   'hours-range': (t) => { S.hours.range = t.dataset.range; store('tl-hours-range', S.hours.range); render(); },
   'hours-by': (t) => { S.hours.by = t.dataset.by; store('tl-hours-by', S.hours.by); render(); },
+  'focus-start': (t) => { const i = byId('issues', t.dataset.id); if (i) startFocus(i); },
+  'focus-open': () => { if (S.focus) { S.focus.open = true; saveFocus(); drawFocus(); } },
+  'focus-hide': (t) => { if (S.focus) { S.focus.open = false; saveFocus(); drawFocus(); } if (t.dataset.go) location.hash = t.dataset.go; else render(); },
+  'focus-pause': () => { const f = S.focus; if (!f) return; if (f.since) { f.acc += Date.now() - f.since; f.since = null; } else f.since = Date.now(); saveFocus(); drawFocus(); },
+  'focus-stop': () => { const f = S.focus; if (!f) return; if (f.since) { f.acc += Date.now() - f.since; f.since = null; } f.review = true; saveFocus(); drawFocus(); },
+  'focus-back': () => { const f = S.focus; if (!f) return; f.review = false; f.since = Date.now(); saveFocus(); drawFocus(); },
+  'focus-log': () => logFocus(),
+  'focus-discard': () => { if (!S.focus) return; const k = `${S.db.meta.teamKey}-${S.focus.number}`; endFocus(); toast(`Stopped focusing on ${k}. Nothing logged.`); },
   'recap-week': (t) => { if (t.disabled) return; location.hash = t.dataset.week === mondayOf(null) ? '#/recap' : '#/recap/' + t.dataset.week; },
   'recap-dismiss': () => { store(recapSeenKey(mondayOf(null)), '1'); render(); },
   'tape-off': () => { setTape(false); toast('Ticker tape hidden. You can turn it back on in Settings.'); if (parseRoute().name === 'settings') render(); },
@@ -1639,6 +1650,11 @@ document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (!S.db) return;   // signed out: no shortcuts on the sign-in screen
 
+  if (S.focus?.open) {   // focus mode owns the keyboard: Esc steps back to Ticker, Enter logs the reviewed time
+    if (e.key === 'Escape') { e.preventDefault(); actions['focus-hide']({ dataset: {} }); }
+    else if (e.key === 'Enter' && tg.id === 'focus-hours') { e.preventDefault(); logFocus(); }
+    return;
+  }
   if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); S.modal?.classList.contains('modal-pal') ? closeModal() : openPalette(); return; }
 
   if (tg.id === 'pal-input') {
@@ -1785,7 +1801,7 @@ const AUTH_COPY = {
             intro: 'An admin approves new accounts. You can sign in once yours is approved.' },
 };
 function authScreen(mode, notice = '') {
-  S.db = null; closeModal(); closeMenu(); clearTimeout(tapeTimer); drawTape([]);
+  S.db = null; closeModal(); closeMenu(); clearTimeout(tapeTimer); drawTape([]); S.focus = null; drawFocus();
   Object.assign(V, { sig: null, kind: null, data: null, error: null, loader: null }); V.seq++;   // nothing from the last session
   issueCache.clear();
   const c = AUTH_COPY[mode];
@@ -1874,6 +1890,79 @@ function openSetPassword(m) {
   $('#tp-input').focus();
 }
 
+// ---------- focus mode (TRK-43) ----------
+// One issue, one timer, nothing else on screen. Stopping adds the time to your timesheet for that issue
+// and the day you started. The timer lives in localStorage, so a reload or a closed tab doesn't lose it.
+const focusKey = () => `tl-focus-${S.user?.id || ''}`;
+let focusTick = null;
+const focusMs = (f) => f.acc + (f.since ? Date.now() - f.since : 0);
+function fmtClock(ms) {
+  const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  return `${h ? h + ':' : ''}${String(m).padStart(h ? 2 : 1, '0')}:${String(x).padStart(2, '0')}`;
+}
+const focusRound = (ms) => Math.round(ms / 900000) / 4;   // nearest quarter hour
+function saveFocus() { store(focusKey(), S.focus ? JSON.stringify(S.focus) : undefined); }
+function loadFocus() { try { S.focus = JSON.parse(load(focusKey(), 'null')); } catch (e) { S.focus = null; } }
+function startFocus(issue) {
+  if (S.focus && S.focus.issueId !== issue.id) { S.focus.open = true; drawFocus(); return toast(`Finish focusing on ${S.db.meta.teamKey}-${S.focus.number} first.`, true); }
+  S.focus = S.focus || { issueId: issue.id, number: issue.number, title: issue.title, projectId: issue.projectId || null, date: ymd(new Date()), acc: 0, since: Date.now() };
+  S.focus.open = true; S.focus.review = false;
+  saveFocus(); drawFocus();
+}
+function endFocus() { S.focus = null; saveFocus(); drawFocus(); render(); }
+function drawFocus() {
+  const el = $('#focus'), f = S.user && S.db ? S.focus : null;
+  clearInterval(focusTick);
+  document.body.classList.toggle('focusing', !!f?.open);
+  if (!f) { el.hidden = true; el.innerHTML = ''; return; }   // the next render() puts the page title back
+  el.hidden = false;
+  const key = `${S.db.meta.teamKey}-${f.number}`, ms = focusMs(f), proj = byId('projects', f.projectId);
+  const day = parseYmd(f.date).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  if (!f.open) {
+    el.className = 'focus-pill';
+    el.innerHTML = `<button data-act="focus-open" title="Back to focus mode"><i class="${f.since ? 'run' : ''}"></i><span class="mono">${key}</span><b class="focus-time">${fmtClock(ms)}</b></button>`;
+  } else {
+    el.className = 'focus-screen';
+    const hours = focusRound(ms);
+    el.innerHTML = `<div class="focus-box" role="dialog" aria-label="Focus mode">
+      <div class="focus-top"><span class="focus-label">${I.clock}Focus</span><span class="spacer"></span>
+        <button class="btn ghost sm" data-act="focus-hide" title="Back to Ticker (the timer keeps going) · Esc">Back to Ticker</button></div>
+      <div class="focus-issue"><span class="mono">${key}</span>${proj ? `<span class="proj-chip">${dot(proj.color)}${esc(proj.name)}</span>` : ''}</div>
+      <h1 class="focus-title">${esc(f.title)}</h1>
+      ${f.review ? `<div class="focus-review">
+          <label>Log <input id="focus-hours" inputmode="decimal" autocomplete="off" value="${fmtH(hours)}" aria-label="Hours to log"> h on ${esc(day)}</label>
+          <p class="muted">${fmtClock(ms)} of focus, rounded to the nearest 15 minutes. Change it if you need to.${ms > 10 * 3600000 ? ' <b class="warn-text">That is a long session: check the timer wasn\'t left running.</b>' : ''}</p>
+          <div class="focus-actions"><button class="btn primary" data-act="focus-log">Log time</button><button class="btn" data-act="focus-back">Keep going</button><button class="btn ghost danger" data-act="focus-discard">Discard</button></div>
+        </div>`
+      : `<div class="focus-time big ${f.since ? '' : 'paused'}" aria-live="off">${fmtClock(ms)}</div>
+        <p class="focus-sub">${f.since ? 'Focusing' : 'Paused'} · goes into your timesheet for ${esc(day)}</p>
+        <div class="focus-actions">
+          <button class="btn" data-act="focus-pause">${f.since ? 'Pause' : 'Resume'}</button>
+          <button class="btn primary" data-act="focus-stop">Stop and log</button>
+          <button class="btn ghost danger" data-act="focus-discard">Discard</button>
+        </div>
+        <a class="link focus-open-issue" href="#/issue/${key}" data-act="focus-hide" data-go="#/issue/${key}">Open the issue</a>`}
+    </div>`;
+    if (f.review) setTimeout(() => $('#focus-hours')?.select(), 0);
+  }
+  const tick = () => {
+    const t = fmtClock(focusMs(f));
+    el.querySelectorAll('.focus-time').forEach((x) => { x.textContent = t; });
+    document.title = `${t} · ${key}`;
+  };
+  tick();
+  if (f.since && !f.review) focusTick = setInterval(tick, 1000);
+}
+async function logFocus() {
+  const f = S.focus, h = parseHours($('#focus-hours')?.value ?? '');
+  if (h === null || h < 0 || h > 24) return toast('Hours must be a number like 1.5 or 1:30.', true);
+  if (!h) { toast('Nothing logged.'); return endFocus(); }
+  const key = `${S.db.meta.teamKey}-${f.number}`;
+  const r = await mutate(() => api.call('POST', '/api/timesheet/add', { issueId: f.issueId, date: f.date, hours: h }),
+    (x) => `Logged ${fmtH(x.added)} h on ${key} (${fmtH(x.hours)} h on it that day)`);
+  if (r) endFocus();   // on an error (say the week is submitted) keep the timer so nothing is lost
+}
+
 // ---------- ticker tape (TRK-41) ----------
 // A thin strip above everything with what just happened. Lives outside #app so redraws don't restart it.
 const TAPE_EVERY = 30000;
@@ -1949,6 +2038,7 @@ async function start() {
   if (!location.hash || location.hash === '#') history.replaceState(null, '', '#/overview');
   render();
   S.tape = load(tapeKey(), '1') !== '0'; refreshTape();
+  loadFocus(); drawFocus();
   await refreshHealth();
   if (!watching) { watching = true; watchHealth(); }
 }
