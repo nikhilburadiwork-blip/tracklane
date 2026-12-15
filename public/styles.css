@@ -685,3 +685,25 @@ body.focusing #app, body.focusing #tape { display: none !important; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .fc-on_track { --fc: #5fbf8a; } :root:not([data-theme="light"]) .fc-at_risk { --fc: #e0a84a; } }
 .fc-strip { gap: 8px; }
 .fc-cell { min-width: 0; overflow: hidden; }
+/* ---------- dependencies (TRK-45) ---------- */
+.row.is-blocked .row-title, .row.is-blocked .key, .card-i.is-blocked .ci-title, .card-i.is-blocked .key { opacity: .5; }
+.card-i.is-blocked { background: color-mix(in srgb, var(--surface) 70%, var(--bg)); }
+.blocked-chip { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11.5px; white-space: nowrap; color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.blocked-chip svg { width: 11px; height: 11px; }
+.deps { display: flex; flex-direction: column; gap: 2px; padding: 2px 0; min-width: 0; }
+.dep-h { font-size: 11.5px; color: var(--faint); margin: 6px 0 2px; }
+.dep-h:first-child { margin-top: 2px; }
+.dep { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; padding: 2px 0; }
+.dep svg { width: 14px; height: 14px; flex: none; }
+.dep a { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.dep a .mono { color: var(--muted); }
+.dep.closed a { color: var(--muted); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 50%, transparent); }
+.dep-x { opacity: 0; }
+.dep:hover .dep-x, .dep-x:focus-visible { opacity: 1; }
+.dep-input { width: 100%; height: 28px; padding: 0 8px; border: 1px dashed var(--border); border-radius: 7px; background: none; color: var(--text); font: inherit; font-size: 12.5px; }
+.dep-input:focus { outline: none; border-style: solid; border-color: var(--accent); background: var(--surface); }
+.dep-none { font-size: 13px; }
+.unblocked-card { margin-bottom: 16px; }
+.unblocked-card .card-head { display: flex; align-items: center; gap: 10px; }
+.unb-why { font-size: 12px; white-space: nowrap; }
+@media (hover: none) { .dep-x { opacity: 1; } }

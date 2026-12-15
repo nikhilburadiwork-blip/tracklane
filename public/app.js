@@ -91,6 +91,7 @@ const I = {
   chart: svg('<path d="M2.5 13.5h11"/><path d="M4.5 11V7.5M8 11V4M11.5 11V8.5"/>'),
   check: svg('<path d="M3.5 8.5l3 3 6-7"/>', 14),
   x: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
+  lock: svg('<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>'),
   list: svg('<path d="M3 4.5h10M3 8h10M3 11.5h10"/>', 14),
   board: svg('<rect x="2.5" y="3" width="3" height="10" rx="1"/><rect x="6.5" y="3" width="3" height="7" rx="1"/><rect x="10.5" y="3" width="3" height="5" rx="1"/>', 14),
   home: svg('<path d="M2.5 7.2L8 2.8l5.5 4.4v6.3a.5.5 0 01-.5.5H3a.5.5 0 01-.5-.5z"/><path d="M6.5 14v-4h3v4"/>'),
@@ -453,14 +454,52 @@ function projStats(pid) {
   return { total, done, pct: total ? Math.round((done * 100) / total) : 0 };
 }
 
+// ---------- dependencies (TRK-45) ----------
+const isClosed = (s) => s === 'done' || s === 'canceled';
+const depKey = (d) => `${S.db.meta.teamKey}-${d.number}`;
+/** "Blocked" chip with what it's waiting on in the tooltip. */
+function blockedChip(i) {
+  if (!i.blocked) return '';
+  const open = (i.blockedBy || []).filter((d) => !isClosed(d.status));
+  return `<span class="blocked-chip" title="${esc('Blocked by ' + open.map((d) => `${depKey(d)} ${d.title}`).join(', '))}">${I.lock}Blocked</span>`;
+}
+function depList(i, side) {
+  const list = side === 'by' ? i.blockedBy || [] : i.blocks || [];
+  const rm = (d) => canEdit() ? `<button class="ib sm dep-x" data-act="dep-remove" data-blocker="${side === 'by' ? d.id : i.id}" data-blocked="${side === 'by' ? i.id : d.id}" title="Remove this link" aria-label="Remove this link">${I.x}</button>` : '';
+  return list.map((d) => `<div class="dep ${isClosed(d.status) ? 'closed' : ''}">${statusIcon(d.status)}<a href="#/issue/${depKey(d)}"><span class="mono">${depKey(d)}</span> ${esc(d.title)}</a>${rm(d)}</div>`).join('');
+}
+function depsHtml(i) {
+  const add = (side) => canEdit() ? `<div class="dep-add"><input class="dep-input" data-side="${side}" data-id="${i.id}" list="dep-options" placeholder="${side === 'by' ? 'Add a blocker' : 'Add an issue this blocks'}: ${S.db.meta.teamKey}-12" aria-label="${side === 'by' ? 'Issue that blocks this one' : 'Issue this one blocks'}" autocomplete="off"></div>` : '';
+  const opts = [...issueCache.values()].filter((x) => x.id !== i.id && !isClosed(x.status)).slice(0, 200)
+    .map((x) => `<option value="${esc(`${issueKey(x)} ${x.title}`)}"></option>`).join('');
+  return `<div class="deps">
+    <div class="dep-h">Blocked by</div>${depList(i, 'by') || (canEdit() ? '' : '<div class="muted dep-none">Nothing</div>')}${add('by')}
+    <div class="dep-h">Blocks</div>${depList(i, 'blocks') || (canEdit() ? '' : '<div class="muted dep-none">Nothing</div>')}${add('blocks')}
+    <datalist id="dep-options">${opts}</datalist></div>`;
+}
+/** Overview: your issues that just got unblocked. */
+function unblockedCard(list) {
+  if (!list?.length) return '';
+  return `<section class="card unblocked-card"><div class="card-head"><h2>Unblocked for you</h2><span class="muted watch-sub">What you were waiting on is done</span></div>
+    <div class="mini-list">${list.map((i) => { const was = (i.blockedBy || []).filter((d) => isClosed(d.status)).map(depKey); return issueRow(byId('issues', i.id) || i, true).replace('<span class="row-meta">', `<span class="row-meta"><span class="muted unb-why">${esc(was.join(', '))} closed ${relTime(i.unblockedAt)}</span>`); }).join('')}</div></section>`;
+}
+async function addDep(input) {
+  const raw = input.value.trim(); if (!raw) return;
+  const m = raw.match(/^(?:[A-Za-z0-9]+-)?(\d+)\b/);
+  if (!m) return toast(`Type an issue number like ${S.db.meta.teamKey}-12.`, true);
+  const other = `${S.db.meta.teamKey}-${m[1]}`, me_ = input.dataset.id;
+  const body = input.dataset.side === 'by' ? { blockerId: other, blockedId: me_ } : { blockerId: me_, blockedId: other };
+  await mutate(() => api.call('POST', '/api/dependencies', body), input.dataset.side === 'by' ? `Now blocked by ${other}` : `Now blocks ${other}`);
+}
+
 function issueRow(i, compact = false) {
-  return `<div class="row" data-open="${i.id}">
+  return `<div class="row ${i.blocked ? 'is-blocked' : ''}" data-open="${i.id}">
     <button class="ib sm" data-menu="priority" data-id="${i.id}" title="Priority: ${PRIO_MAP[i.priority]?.name}">${prioIcon(i.priority)}</button>
     <span class="key">${issueKey(i)}</span>
     <button class="ib sm" data-menu="status" data-id="${i.id}" title="Status: ${STATUS_MAP[i.status]?.name}">${statusIcon(i.status)}</button>
     <span class="row-title">${esc(i.title)}</span>
     <span class="row-meta">
-      ${compact ? estChip(i) + dueChip(i) : `${labelsHtml(i)}${projChip(i)}${estChip(i)}${dueChip(i)}<span class="date">${shortDate(i.createdAt)}</span>`}
+      ${compact ? blockedChip(i) + estChip(i) + dueChip(i) : `${blockedChip(i)}${labelsHtml(i)}${projChip(i)}${estChip(i)}${dueChip(i)}<span class="date">${shortDate(i.createdAt)}</span>`}
       <button class="ib sm" data-menu="assignee" data-id="${i.id}" title="Assignee">${avatar(i.assigneeId)}</button>
     </span>
   </div>`;
@@ -642,11 +681,11 @@ function boardHtml(cols) {
   }).join('')}</div>`;
 }
 function cardHtml(i) {
-  return `<div class="card-i" draggable="${canEdit()}" data-open="${i.id}">
+  return `<div class="card-i ${i.blocked ? 'is-blocked' : ''}" draggable="${canEdit()}" data-open="${i.id}">
     <div class="ci-top"><span class="key">${issueKey(i)}</span><span class="spacer"></span>
       <button class="ib sm" data-menu="assignee" data-id="${i.id}">${avatar(i.assigneeId, 'xs')}</button></div>
     <div class="ci-title">${statusIcon(i.status)}<span>${esc(i.title)}</span></div>
-    <div class="ci-meta"><button class="ib sm" data-menu="priority" data-id="${i.id}" title="Priority">${prioIcon(i.priority)}</button>${labelsHtml(i)}${estChip(i)}${dueChip(i)}</div>
+    <div class="ci-meta"><button class="ib sm" data-menu="priority" data-id="${i.id}" title="Priority">${prioIcon(i.priority)}</button>${blockedChip(i)}${labelsHtml(i)}${estChip(i)}${dueChip(i)}</div>
   </div>`;
 }
 function refreshIssues(withFilters = true) {
@@ -711,6 +750,9 @@ function issuePage(key) {
   </div>`;
 }
 function activityText(c) {
+  const k = (n) => `<b>${esc(S.db.meta.teamKey)}-${esc(n)}</b>`;
+  if (c.field === 'blockedBy') return c.to ? `marked this as blocked by ${k(c.to)}` : `removed the block from ${k(c.from)}`;
+  if (c.field === 'unblocked') return `closed ${k(c.to)}, so this is no longer waiting on it`;
   const names = {
     status: (v) => STATUS_MAP[v]?.name, priority: (v) => PRIO_MAP[v]?.name,
     assigneeId: (v) => (v ? member(v)?.name : 'Unassigned'), projectId: (v) => (v ? byId('projects', v)?.name : 'No project'),
@@ -748,6 +790,7 @@ function propsPanel(i) {
     ${prop('Due date', `<input type="date" class="prop-date" data-id="${i.id}" value="${esc(i.dueDate || '')}" ${canEdit() ? '' : 'disabled'}>`)}
     ${prop('Estimate', `<span class="est-prop"><input class="prop-est" inputmode="decimal" autocomplete="off" data-id="${i.id}" value="${i.estimate ? fmtH(i.estimate) : ''}" placeholder="${canEdit() ? 'Add' : 'None'}" aria-label="Estimate in hours" ${canEdit() ? '' : 'disabled'}><span class="muted">hours</span></span>`)}
     ${prop('Logged', loggedHtml(i))}
+    ${prop('Dependencies', depsHtml(i))}
   </div>
   <div class="side-meta">Created ${relTime(i.createdAt)} by ${esc(member(i.creatorId)?.name || 'someone')}<br>Updated ${relTime(i.updatedAt)}</div>`;
 }
@@ -1039,7 +1082,7 @@ function workloadCard(w) {
 function overviewPage() {
   const o = viewData('overview', 'overview', async () => {
     const r = await api.call('GET', '/api/overview');
-    remember(r.mine);
+    remember(r.mine); remember(r.unblocked);
     return r;
   });
   const h = new Date().getHours();
@@ -1073,6 +1116,7 @@ function overviewPage() {
       ${stat(I.cal, 'Overdue', overdue, overdue ? 'past their due date' : 'nothing overdue', '#/issues', true)}
     </div>
     ${recapBanner()}
+    ${unblockedCard(o.unblocked)}
     ${watchCard(o.watch)}
     <div class="ov-grid">
       <section class="card"><div class="card-head"><h2>Assigned to you</h2><a class="link" href="#/my-issues">View all</a></div>
@@ -1643,6 +1687,7 @@ const actions = {
   },
   'hours-range': (t) => { S.hours.range = t.dataset.range; store('tl-hours-range', S.hours.range); render(); },
   'hours-by': (t) => { S.hours.by = t.dataset.by; store('tl-hours-by', S.hours.by); render(); },
+  'dep-remove': (t) => mutate(() => api.call('DELETE', `/api/dependencies?blocker=${encodeURIComponent(t.dataset.blocker)}&blocked=${encodeURIComponent(t.dataset.blocked)}`), 'Link removed'),
   'focus-start': (t) => { const i = byId('issues', t.dataset.id); if (i) startFocus(i); },
   'focus-open': () => { if (S.focus) { S.focus.open = true; saveFocus(); drawFocus(); } },
   'focus-hide': (t) => { if (S.focus) { S.focus.open = false; saveFocus(); drawFocus(); } if (t.dataset.go) location.hash = t.dataset.go; else render(); },
@@ -1762,6 +1807,7 @@ document.addEventListener('change', (e) => {
     return;
   }
   if (t.id === 'ts-member') { S.tsMember = t.value === me() ? null : t.value; render(); return; }
+  if (t.classList.contains('dep-input')) { addDep(t); return; }
   if (t.id === 'recap-member') { S.recapMember = t.value === me() ? null : t.value; render(); return; }
   if (t.id === 'hours-from' || t.id === 'hours-to') {
     const [from, to] = hoursRange();
