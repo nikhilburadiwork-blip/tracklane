@@ -301,6 +301,7 @@ function ConvertTo-Item([string]$col, $row) {
     $o['labelIds'] = @()
     if ($null -ne $o['estimate']) { $o['estimate'] = [double]$o['estimate'] }   # TRK-39
     $o['logged'] = 0.0
+    $o['blockedBy'] = @(); $o['blocks'] = @(); $o['blocked'] = $false   # TRK-45
   }
   if ($col -eq 'members') {
     # Only whether a password exists is shared, never the password data itself
@@ -330,7 +331,7 @@ function Get-Items([string]$col, [string]$id) {
       $x = $byId[$l['IssueId']]
       if ($x) { $x['labelIds'] = @($x['labelIds']) + $l['LabelId'] }
     }
-    Add-LoggedHours $items
+    Add-LoggedHours $items; Add-Blocks $items
   }
   return , $items
 }
@@ -362,6 +363,7 @@ function Get-State {
   # Timesheets (TRK-37), so the backup download really holds everything
   $s['timeEntries'] = @(foreach ($r in (Invoke-Sql 'SELECT MemberId, IssueId, WorkDate, Hours FROM dbo.TimeEntries ORDER BY WorkDate, MemberId')) {
     [ordered]@{ memberId = $r['MemberId']; issueId = $r['IssueId']; date = $r['WorkDate']; hours = [double]$r['Hours'] } })
+  $s['issueBlocks'] = @(foreach ($r in (Invoke-Sql 'SELECT BlockerId, BlockedId, CreatedBy, CreatedAt FROM dbo.IssueBlocks')) { [ordered]@{ blockerId = $r['BlockerId']; blockedId = $r['BlockedId']; createdBy = $r['CreatedBy']; createdAt = $r['CreatedAt'] } })   # TRK-45
   $s['timeLeave'] = @(foreach ($r in (Invoke-Sql 'SELECT MemberId, LeaveDate FROM dbo.TimeLeave ORDER BY LeaveDate')) { [ordered]@{ memberId = $r['MemberId']; date = $r['LeaveDate'] } })
   $s['timeWeeks'] = @(foreach ($r in (Invoke-Sql 'SELECT * FROM dbo.TimeWeeks ORDER BY WeekStart')) {
     [ordered]@{ memberId = $r['MemberId']; weekStart = $r['WeekStart']; status = $r['Status']; submittedAt = $r['SubmittedAt']; approvedBy = $r['ApprovedBy']; approvedAt = $r['ApprovedAt'] } })
@@ -406,7 +408,7 @@ WHERE i.Id IN (SELECT IssueId FROM dbo.TimeEntries WHERE MemberId = @M AND WorkD
    OR (i.AssigneeId = @M AND i.Status NOT IN ('done', 'canceled'))
 ORDER BY CASE i.Priority WHEN 0 THEN 5 ELSE i.Priority END, i.Number
 '@ $p)) { $issues.Add((ConvertTo-Item 'issues' $r)) }
-  Add-LoggedHours $issues
+  Add-LoggedHours $issues; Add-Blocks $issues
   [ordered]@{
     weekStart = $Monday.ToString('yyyy-MM-dd'); memberId = $MemberId
     days = @(0..6 | ForEach-Object { $d = $Monday.AddDays($_).ToString('yyyy-MM-dd'); [ordered]@{ date = $d; leave = ($leave -contains $d) } })
@@ -897,6 +899,69 @@ function Add-LoggedHours($items) {
     $by[$r['IssueId']]['logged'] = [double]$r['h']
   }
 }
+# Dependencies (TRK-45): what blocks each issue and what it blocks, as small {id, number, title, status}
+# objects so the app can show them without loading the other issue. "blocked" = any blocker still open.
+$ClosedStatuses = @('done', 'canceled')
+function Add-Blocks($items) {
+  if (-not $items.Count) { return }
+  $p = @{}; $by = @{}
+  foreach ($it in $items) { $by[$it['id']] = $it }
+  $in = Add-InList $p 'i' @($by.Keys)
+  $mini = { param($r) [ordered]@{ id = $r['Id']; number = [int]$r['Number']; title = $r['Title']; status = $r['Status'] } }
+  foreach ($r in (Invoke-Sql "SELECT b.BlockedId AS Mine, x.Id, x.Number, x.Title, x.Status FROM dbo.IssueBlocks b JOIN dbo.Issues x ON x.Id = b.BlockerId WHERE b.BlockedId IN ($in) ORDER BY x.Number" $p)) {
+    $it = $by[$r['Mine']]; $it['blockedBy'] = @($it['blockedBy']) + (& $mini $r)
+    if ($r['Status'] -notin $ClosedStatuses) { $it['blocked'] = $true }
+  }
+  foreach ($r in (Invoke-Sql "SELECT b.BlockerId AS Mine, x.Id, x.Number, x.Title, x.Status FROM dbo.IssueBlocks b JOIN dbo.Issues x ON x.Id = b.BlockedId WHERE b.BlockerId IN ($in) ORDER BY x.Number" $p)) {
+    $it = $by[$r['Mine']]; $it['blocks'] = @($it['blocks']) + (& $mini $r)
+  }
+}
+# Would "Blocker blocks Blocked" close a loop? True if Blocker is already (indirectly) waiting on Blocked.
+function Test-BlockLoop([string]$Blocker, [string]$Blocked) {
+  $seen = @{}; $todo = [System.Collections.Generic.Queue[string]]::new(); $todo.Enqueue($Blocker)
+  while ($todo.Count) {
+    $x = $todo.Dequeue()
+    if ($x -eq $Blocked) { return $true }
+    if ($seen.ContainsKey($x)) { continue }
+    $seen[$x] = $true
+    foreach ($r in (Invoke-Sql 'SELECT BlockerId FROM dbo.IssueBlocks WHERE BlockedId = @X' @{ X = $x })) { $todo.Enqueue($r['BlockerId']) }
+  }
+  return $false
+}
+# POST /api/dependencies { blockerId, blockedId }   DELETE /api/dependencies?blocker=&blocked=
+function Invoke-Dependency([string]$Method, $qs, $b, $User) {
+  if ($User.role -notin 'admin', 'member') { return New-Result 403 @{ error = 'Viewers can look but not make changes. Ask an admin for Member access.' } }
+  $blockerRef = if ($Method -eq 'POST') { [string]$b['blockerId'] } else { [string]$qs['blocker'] }
+  $blockedRef = if ($Method -eq 'POST') { [string]$b['blockedId'] } else { [string]$qs['blocked'] }
+  $er = Resolve-IssueRef $blockerRef; $ed = Resolve-IssueRef $blockedRef
+  if (-not $er -or -not $ed) { return New-Result 400 @{ error = 'Issue not found.' } }
+  $key = { param($i) "$((Get-Meta)['teamKey'])-$($i['number'])" }
+  $now = Get-Now
+  if ($Method -eq 'POST') {
+    if ($er['id'] -eq $ed['id']) { return New-Result 400 @{ error = "An issue can't block itself." } }
+    $st = @{ exists = $false; loop = $false }   # the transaction block runs in its own scope
+    Use-Tx {
+      Invoke-Sql 'SELECT 1 FROM dbo.IssueBlocks WITH (UPDLOCK, HOLDLOCK) WHERE BlockerId = @A AND BlockedId = @B' @{ A = $er['id']; B = $ed['id'] } -NonQuery
+      if ([int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.IssueBlocks WHERE BlockerId = @A AND BlockedId = @B' @{ A = $er['id']; B = $ed['id'] } -Scalar)) { $st.exists = $true; return }
+      if (Test-BlockLoop $er['id'] $ed['id']) { $st.loop = $true; return }
+      Invoke-Sql 'INSERT INTO dbo.IssueBlocks (BlockerId, BlockedId, CreatedBy, CreatedAt) VALUES (@A, @B, @U, @N)' @{ A = $er['id']; B = $ed['id']; U = $User.id; N = $now } -NonQuery
+      Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $ed['id']; field = 'blockedBy'; from = $null; to = [string]$er['number']; authorId = $User.id; createdAt = $now; updatedAt = $now }
+      Invoke-Sql 'UPDATE dbo.Issues SET UpdatedAt = @N WHERE Id IN (@A, @B)' @{ A = $er['id']; B = $ed['id']; N = $now } -NonQuery
+    } | Out-Null
+    if ($st.loop) { return New-Result 400 @{ error = "$(& $key $ed) already waits on $(& $key $er) (directly or through other issues), so this would make a loop." } }
+    return New-Result $(if ($st.exists) { 200 } else { 201 }) @{ blocker = (Get-Item 'issues' $er['id']); blocked = (Get-Item 'issues' $ed['id']) }
+  }
+  $gone = Use-Tx {
+    $n = [int](Invoke-Sql 'SELECT COUNT(*) FROM dbo.IssueBlocks WITH (UPDLOCK, HOLDLOCK) WHERE BlockerId = @A AND BlockedId = @B' @{ A = $er['id']; B = $ed['id'] } -Scalar)
+    if (-not $n) { return $false }
+    Invoke-Sql 'DELETE FROM dbo.IssueBlocks WHERE BlockerId = @A AND BlockedId = @B' @{ A = $er['id']; B = $ed['id'] } -NonQuery
+    Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $ed['id']; field = 'blockedBy'; from = [string]$er['number']; to = $null; authorId = $User.id; createdAt = $now; updatedAt = $now }
+    Invoke-Sql 'UPDATE dbo.Issues SET UpdatedAt = @N WHERE Id IN (@A, @B)' @{ A = $er['id']; B = $ed['id']; N = $now } -NonQuery
+    return $true
+  }
+  if (-not $gone) { return New-Result 404 @{ error = 'Those issues are not linked.' } }
+  return New-Result 200 @{ blocker = (Get-Item 'issues' $er['id']); blocked = (Get-Item 'issues' $ed['id']) }
+}
 # Estimate in hours: empty means none; otherwise more than 0 and at most 9999. Returns an error or $null.
 function Test-Estimate($fields) {
   if (-not $fields.Contains('estimate')) { return $null }
@@ -947,7 +1012,7 @@ function Find-Issues($f, [string]$GroupBy = 'none', [string]$Sort = 'priority', 
   $items = [System.Collections.Generic.List[object]]::new()
   foreach ($r in (Invoke-Sql "SELECT i.* FROM $IssueFrom$where ORDER BY $order OFFSET @off ROWS FETCH NEXT @lim ROWS ONLY" $p)) { $items.Add((ConvertTo-Item 'issues' $r)) }
   Add-LabelIds $items
-  Add-LoggedHours $items
+  Add-LoggedHours $items; Add-Blocks $items
   $res = [ordered]@{ items = $items; total = 0; offset = $Offset; limit = $Limit; counts = [ordered]@{} }
   if ($GroupBy -eq 'none') { $res.total = [int](Invoke-Sql "SELECT COUNT(*) FROM $IssueFrom$where" $p -Scalar) }
   else {
@@ -1081,6 +1146,18 @@ FROM dbo.Issues
     $c = ConvertTo-Item 'comments' $r
     $c['issue'] = [ordered]@{ id = $r['IssueId']; number = $r['IssueNumber']; title = $r['IssueTitle'] }
     $c
+  })
+  # Unblocked for you (TRK-45): your not-started issues whose blocker was closed in the last week and
+  # that nothing else still blocks. Starting one (or it being blocked again) takes it off the list.
+  $o.unblocked = @(foreach ($r in (Invoke-Sql @'
+SELECT TOP 6 i.Id, MAX(c.CreatedAt) AS At
+FROM dbo.Comments c JOIN dbo.Issues i ON i.Id = c.IssueId
+WHERE c.Kind = 'activity' AND c.Field = 'unblocked' AND c.CreatedAt >= @W AND i.AssigneeId = @M AND i.Status IN ('backlog', 'todo')
+  AND NOT EXISTS (SELECT 1 FROM dbo.IssueBlocks b JOIN dbo.Issues x ON x.Id = b.BlockerId WHERE b.BlockedId = i.Id AND x.Status NOT IN ('done', 'canceled'))
+GROUP BY i.Id ORDER BY MAX(c.CreatedAt) DESC
+'@ @{ W = $weekAgo; M = $User.id })) {
+    $it = Get-Item 'issues' $r['Id']
+    if ($it) { $it['unblockedAt'] = [long]$r['At']; $it }
   })
   # Only admins hear about people who may be overworked, and only when someone is (TRK-40)
   if ($User.role -eq 'admin') { $o.watch = @((Get-BurnoutRadar).people | Where-Object { $_.flags.Count }) }
@@ -1513,7 +1590,7 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
       return New-Result 400 @{ error = 'Title is required' }
     }
     if ($col -eq 'issues') { $err = Test-Estimate $b; if ($err) { return New-Result 400 @{ error = $err } } }
-    foreach ($k in 'creatorId', 'authorId', 'kind', 'issueId', 'logged') { $b.Remove($k) }   # who wrote it / where it lives never changes
+    foreach ($k in 'creatorId', 'authorId', 'kind', 'issueId', 'logged', 'blockedBy', 'blocks', 'blocked') { $b.Remove($k) }   # who wrote it / where it lives never changes
     if ($col -eq 'members') {
       $err = Test-MemberFields $b $cur
       if (-not $err -and $cur['id'] -eq $User.id -and (($b.Contains('role') -and $b['role'] -ne 'admin') -or ($b.Contains('active') -and -not $b['active']))) {
@@ -1536,6 +1613,13 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
         foreach ($k in $Tracked) {
           if ($b.Contains($k) -and "$($now2[$k])" -ne "$($b[$k])") {
             Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $id; field = $k; from = $now2[$k]; to = $b[$k]; authorId = $me; createdAt = $now; updatedAt = $now }
+          }
+        }
+        # Closing a blocker tells everyone waiting on it (TRK-45): a note in each open blocked issue's history,
+        # which also puts it in its assignee's "Unblocked for you" list
+        if ($b.Contains('status') -and $b['status'] -in $ClosedStatuses -and $now2['status'] -notin $ClosedStatuses) {
+          foreach ($r in (Invoke-Sql "SELECT i.Id FROM dbo.IssueBlocks x JOIN dbo.Issues i ON i.Id = x.BlockedId WHERE x.BlockerId = @Id AND i.Status NOT IN ('done', 'canceled')" @{ Id = $id })) {
+            Add-Item 'comments' @{ id = (New-Id 'c'); kind = 'activity'; issueId = $r['Id']; field = 'unblocked'; from = $null; to = [string]$now2['number']; authorId = $me; createdAt = $now; updatedAt = $now }
           }
         }
       }
@@ -1574,6 +1658,7 @@ function Invoke-Resource([string]$Method, [string]$col, [string]$id, $Body, $Use
           Invoke-Sql $sql @{ Id = $id } -NonQuery
         }
       }
+      if ($col -eq 'issues') { Invoke-Sql 'DELETE FROM dbo.IssueBlocks WHERE BlockerId = @Id OR BlockedId = @Id' @{ Id = $id } -NonQuery }   # TRK-45
       # Issue comments and label links are removed by ON DELETE CASCADE
       Invoke-Sql "DELETE FROM dbo.$($Schema[$col].Table) WHERE Id = @Id" @{ Id = $id } -NonQuery
     } | Out-Null
@@ -1703,6 +1788,10 @@ function Invoke-Api($ctx, [string[]]$parts) {
     return Send-Json $ctx 200 (Get-EstimateReport ([string]$req.QueryString['by']))
   }
   if ($parts[1] -eq 'tape' -and $parts.Count -eq 2 -and $method -eq 'GET') { return Send-Json $ctx 200 (Get-Tape) }
+  if ($parts[1] -eq 'dependencies' -and $parts.Count -eq 2 -and $method -in 'POST', 'DELETE') {
+    $r = Invoke-Dependency $method $req.QueryString $(if ($method -eq 'POST') { Read-Body $req } else { @{} }) $user
+    return Send-Json $ctx $r.Status $r.Body
+  }
   if ($parts[1] -eq 'recap' -and $parts.Count -eq 2 -and $method -eq 'GET') {
     $monday = Get-WeekStart ([string]$req.QueryString['week'])
     if (-not $monday) { return Send-Json $ctx 400 @{ error = 'Week must look like 2026-12-14.' } }

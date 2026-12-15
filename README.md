@@ -63,6 +63,7 @@ On first start the server:
 | `Issues` | issues (`AssigneeId`/`CreatorId` → `Members`, `ProjectId` → `Projects`) |
 | `IssueLabels` | many-to-many link between issues and labels |
 | `Comments` | comments and change history (`IssueId` → `Issues`, cascade delete) |
+| `IssueBlocks` | which issue blocks which (TRK-45) |
 | `TimeEntries` | hours per person, issue and day (people and issues with hours can't be deleted) |
 | `TimeLeave` | days a person marked as leave |
 | `TimeWeeks` | submitted and approved weeks (who approved, and when) |
@@ -99,6 +100,7 @@ The app reads through a few small endpoints instead of downloading everything:
 | `GET /api/hours?from=&to=&by=project` | the hours report, grouped by `project`, `member` or `issue` |
 | `GET /api/estimates?by=project` | done issues with an estimate: estimated vs actual hours, grouped by `project` or `label`, plus the biggest overruns |
 | `GET /api/workload` | admins only: everyone's hours for the last 8 weeks, long-week streaks, last leave day and any flags |
+| `POST /api/dependencies` | `{ blockerId, blockedId }` (ids or keys like `TRK-12`): mark that one issue blocks another. Loops are refused. `DELETE /api/dependencies?blocker=&blocked=` removes the link |
 | `GET /api/tape` | the latest 25 things that happened in the last 30 days: issues created, moved, closed or canceled, and hours logged |
 | `GET /api/recap?week=2026-12-14` | one person's week: issues closed and created, comments, hours by day and issue, biggest win, streaks (`&member=` for admins) |
 | `GET /api/export` | everything as one JSON file, timesheets included (Settings → Download backup) |
@@ -248,6 +250,9 @@ full-text indexes) can't go in a migration; run those by hand.
 - **Workload radar** (admins only): quietly flags anyone logging more than 45 h a week for 3 weeks
   running, or with no leave for 90 days. Flagged people show in a "Worth a check-in" card on the
   Overview; the Hours page has everyone's last 8 weeks. The limits are settings at the top of `server.ps1`.
+- **Dependencies**: on an issue, add what blocks it (or what it blocks) by typing its ID. Issues with an
+  open blocker are dimmed with a **Blocked** chip in lists and on the board. Closing a blocker notes it in
+  the waiting issue's history and puts it in its assignee's **Unblocked for you** list on the Overview.
 - **Focus mode**: on an issue, click **Focus** and everything else gets out of the way: just the issue and a
   timer. Pause, step back to Ticker (a small timer stays in the corner), or **Stop and log**, which adds the
   time, rounded to 15 minutes and editable before saving, to your timesheet for that issue and the day you
