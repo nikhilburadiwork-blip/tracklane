@@ -477,7 +477,7 @@ table.conflict tbody th { color: var(--muted); font-weight: 500; width: 90px; }
 
 /* Viewer role (TRK-35): hide controls a Viewer can't use */
 #app.read-only [data-act=new-issue], #app.read-only [data-act=new-project], #app.read-only [data-act=edit-project],
-#app.read-only [data-act=delete-issue], #app.read-only .composer, #app.read-only .prop-btn.add { display: none !important; }
+#app.read-only [data-act=delete-issue], #app.read-only .prop-btn.add { display: none !important; }
 #app.read-only .card-i { cursor: pointer; }
 #app.read-only [data-menu] { cursor: default; }
 #app.read-only [data-menu]:hover { background: none; }
@@ -707,3 +707,24 @@ body.focusing #app, body.focusing #tape { display: none !important; }
 .unblocked-card .card-head { display: flex; align-items: center; gap: 10px; }
 .unb-why { font-size: 12px; white-space: nowrap; }
 @media (hover: none) { .dep-x { opacity: 1; } }
+/* TRK-47: notes on the timesheet (each one is also a comment on the issue) */
+.ts-issue-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ts-issue-top a { flex: 1; }
+.ts-note-btn { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--muted); opacity: .55; }
+.ts-grid tr:hover .ts-note-btn, .ts-note-btn:focus-visible { opacity: 1; }
+.ts-note-btn.has { opacity: 1; color: var(--accent); }
+.ts-note-btn span { font-size: 11px; font-variant-numeric: tabular-nums; }
+.modal-tsn { width: min(520px, 94vw); }
+.tsn-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.tsn-list { max-height: 42vh; overflow: auto; padding: 4px 16px; display: grid; gap: 10px; }
+.tsn-item { border-left: 2px solid var(--border); padding: 2px 0 2px 10px; }
+.tsn-meta { font-size: 12px; margin-bottom: 2px; }
+.tsn-body { white-space: normal; overflow-wrap: anywhere; }
+.tsn-empty { margin: 6px 0; }
+.tsn-form { display: grid; gap: 8px; padding: 8px 16px 4px; }
+.tsn-day select { font: inherit; }
+.tsn-day { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+#tsn-body { min-height: 90px; resize: vertical; width: 100%; font: inherit; color: var(--text); background: transparent; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; outline: 0; }
+#tsn-body:focus { border-color: var(--accent); }
+.ts-tag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.ts-tag svg { width: 12px; height: 12px; }
