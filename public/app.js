@@ -86,6 +86,7 @@ const I = {
   chev: svg('<path d="M4.5 6.5L8 10l3.5-3.5"/>', 14),
   chevR: svg('<path d="M6.5 4.5L10 8l-3.5 3.5"/>', 12),
   chevL: svg('<path d="M9.5 4.5L6 8l3.5 3.5"/>', 12),
+  spark: svg('<path d="M8 2.5l1.3 3.2L12.5 7l-3.2 1.3L8 11.5 6.7 8.3 3.5 7l3.2-1.3z"/><path d="M12.5 11.5l.5 1.2 1.2.5-1.2.5-.5 1.2-.5-1.2-1.2-.5 1.2-.5z"/>', 14),
   clock: svg('<circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.3 1.4"/>'),
   chart: svg('<path d="M2.5 13.5h11"/><path d="M4.5 11V7.5M8 11V4M11.5 11V8.5"/>'),
   check: svg('<path d="M3.5 8.5l3 3 6-7"/>', 14),
@@ -1032,7 +1033,12 @@ function timesheetPage(weekArg) {
   const locked = !!w || !own || !canLogTime();
   const hours = {};   // issueId -> date -> hours
   for (const e of d.entries) (hours[e.issueId] ||= {})[e.date] = e.hours;
-  const ids = [...new Set([...d.issues.map((i) => i.id), ...(own && S.tsExtra?.[week] || [])])];
+  // Suggested hours (TRK-38): shown faintly in empty cells until accepted
+  const sug = own && !locked && S.tsSuggest?.key === `${memberId}:${week}` ? S.tsSuggest : null;
+  const sugAt = {};
+  for (const s of sug?.items || []) if (!hours[s.issueId]?.[s.date]) (sugAt[s.issueId] ||= {})[s.date] = s;
+  const sugLeft = Object.values(sugAt).flatMap((x) => Object.values(x));
+  const ids = [...new Set([...d.issues.map((i) => i.id), ...(own && S.tsExtra?.[week] || []), ...sugLeft.map((s) => s.issueId)])];
   const rows = ids.map((id) => byId('issues', id)).filter(Boolean);
   const dayTotal = (date) => d.entries.filter((e) => e.date === date).reduce((s, e) => s + e.hours, 0);
   const rowTotal = (id) => Object.values(hours[id] || {}).reduce((s, h) => s + h, 0);
@@ -1043,6 +1049,11 @@ function timesheetPage(weekArg) {
   if (w?.status === 'approved') banner.push(`<div class="ts-note ok">${I.check} Approved by ${esc(member(w.approvedBy)?.name || 'an admin')} ${relTime(w.approvedAt)}. The hours are locked${isAdmin() ? '' : '; ask an admin if something needs changing'}.</div>`);
   else if (w?.status === 'submitted') banner.push(`<div class="ts-note warn">Submitted ${relTime(w.submittedAt)}, waiting for an admin to approve it.${own ? ' Withdraw it if you need to change something.' : ''}</div>`);
   if (!canLogTime()) banner.push(`<div class="ts-note">You have view-only access, so you can't log time.</div>`);
+  if (sugLeft.length) {
+    const sh = sugLeft.reduce((s, x) => s + x.hours, 0), days = new Set(sugLeft.map((x) => x.date)).size;
+    banner.push(`<div class="ts-note suggest">${I.spark}<span>Suggested <b>${fmtH(sh)} h</b> over ${days} day${days === 1 ? '' : 's'} from what you did in Ticker, shown faintly below. Hover a cell to see why. Type over any you want to change, then accept the rest.</span>
+      <span class="spacer"></span><button class="btn ghost sm" data-act="ts-dismiss">Dismiss</button><button class="btn primary sm" data-act="ts-accept">Accept ${sugLeft.length === 1 ? 'it' : `all ${sugLeft.length}`}</button></div>`);
+  }
 
   const pendingCard = isAdmin() && d.pending.length ? `<section class="card attention ts-pending"><h2>Waiting for approval <span class="tag warn">${d.pending.length}</span></h2>
     <div>${d.pending.map((p) => `<div class="list-row">${avatar(p.memberId, 'sm')}<span style="flex:1"><b>${esc(member(p.memberId)?.name || 'Someone')}</b> <span class="muted">${weekLabel(p.weekStart)} · ${fmtH(p.hours)} h · sent ${relTime(p.submittedAt)}</span></span>
@@ -1069,7 +1080,10 @@ function timesheetPage(weekArg) {
   const body = rows.map((i, r) => `<tr>
       <td class="ts-issue"><a href="#/issue/${issueKey(i)}"><span class="ts-key">${issueKey(i)}</span>${statusIcon(i.status)}<span class="ts-title">${esc(i.title)}</span></a>
         <div class="ts-sub">${projChip(i) || '<span class="muted">No project</span>'}${i.assigneeId && i.assigneeId !== memberId ? ` <span class="muted">· ${esc(member(i.assigneeId)?.name || '')}</span>` : ''}</div></td>
-      ${d.days.map((x, k) => { const h = hours[i.id]?.[x.date]; return `<td class="${k >= 5 ? 'we' : ''} ${x.leave ? 'leave' : ''}"><input class="ts-cell" inputmode="decimal" autocomplete="off" aria-label="${esc(issueKey(i))} ${x.date}" data-issue="${i.id}" data-date="${x.date}" data-r="${r}" data-c="${k}" value="${h ? fmtH(h) : ''}" ${locked ? 'disabled' : ''}></td>`; }).join('')}
+      ${d.days.map((x, k) => {
+        const h = hours[i.id]?.[x.date], s = sugAt[i.id]?.[x.date];
+        const hint = s ? ` placeholder="${fmtH(s.hours)}" title="Suggested from: ${esc(s.reason)}"` : '';
+        return `<td class="${k >= 5 ? 'we' : ''} ${x.leave ? 'leave' : ''}"><input class="ts-cell ${s ? 'suggested' : ''}" inputmode="decimal" autocomplete="off" aria-label="${esc(issueKey(i))} ${x.date}${s ? `, suggested ${fmtH(s.hours)} hours` : ''}" data-issue="${i.id}" data-date="${x.date}" data-r="${r}" data-c="${k}" value="${h ? fmtH(h) : ''}"${hint} ${locked ? 'disabled' : ''}></td>`; }).join('')}
       <td class="ts-total" data-row-total="${i.id}">${fmtH(rowTotal(i.id)) === '0' ? '' : fmtH(rowTotal(i.id))}</td></tr>`).join('');
   const foot = `<tr><td class="ts-issue muted">Day total</td>${d.days.map((x, k) => `<td class="${k >= 5 ? 'we' : ''} ${x.leave ? 'leave' : ''}" data-day-total="${x.date}">${dayTotal(x.date) ? fmtH(dayTotal(x.date)) : ''}</td>`).join('')}<td class="ts-total" id="ts-week-total">${fmtH(d.total)}</td></tr>`;
 
@@ -1082,7 +1096,7 @@ function timesheetPage(weekArg) {
       <div class="ts-fig"><span class="muted">Leave</span><b>${leaveDays} day${leaveDays === 1 ? '' : 's'}</b></div>
       <div class="ts-fig"><span class="muted">Status</span>${status}</div>
       <span class="spacer"></span>
-      ${own && !locked ? `<button class="btn ghost" data-act="ts-add">${I.plus} Add an issue</button>` : ''}${actions}
+      ${own && !locked ? `<button class="btn ghost" data-act="ts-suggest" title="Suggest hours for empty days from what you did in Ticker">${I.spark} Suggest hours</button><button class="btn ghost" data-act="ts-add">${I.plus} Add an issue</button>` : ''}${actions}
     </div>
     ${rows.length ? `<div class="ts-wrap"><table class="ts-grid">
       <thead><tr><th class="ts-issue">Issue</th>${th}<th class="ts-total">Total</th></tr></thead>
@@ -1102,7 +1116,15 @@ async function saveTsCell(input) {
   try {
     const sheet = await api.call('POST', '/api/timesheet/hours', { issueId: input.dataset.issue, date: input.dataset.date, hours: v });
     input.dataset.saved = shown;
-    if (V.kind === 'timesheet' && V.data) { V.data = { ...V.data, ...sheet, pending: V.data.pending }; updateTsTotals(); }
+    if (V.kind === 'timesheet' && V.data) {
+      V.data = { ...V.data, ...sheet, pending: V.data.pending };
+      if (input.classList.contains('suggested')) {
+        // The suggestion banner counts what's left, so redraw, keeping the cursor where it was
+        const at = document.activeElement?.classList.contains('ts-cell') ? document.activeElement.dataset : null;
+        render();
+        if (at) $(`.ts-cell[data-issue="${at.issue}"][data-date="${at.date}"]`)?.focus();
+      } else updateTsTotals();
+    }
   } catch (e) {
     input.value = prev; toast('Error: ' + e.message, true);
   } finally { input.classList.remove('saving'); }
@@ -1397,6 +1419,32 @@ const actions = {
     const items = found.items.filter((i) => !shown.has(i.id)).map((i) => ({ value: i.id, label: `${issueKey(i)} ${i.title}`, icon: statusIcon(i.status) }));
     if (!items.length) { toast('Every open issue is already on your timesheet.'); return; }
     openMenu(t, { items, onPick: (id) => { (S.tsExtra[week] ||= []).push(id); render(); setTimeout(() => $(`.ts-cell[data-issue="${id}"]`)?.focus(), 0); } });
+  },
+  'ts-suggest': async (t) => {
+    const d = V.data; if (!d) return;
+    t.disabled = true;
+    try {
+      const r = await api.call('GET', `/api/timesheet/suggest?week=${d.weekStart}`);
+      remember(r.issues);
+      if (!r.items.length) { S.tsSuggest = null; toast('Nothing to suggest: no empty past weekdays with activity this week.'); render(); return; }
+      S.tsSuggest = { key: `${d.memberId}:${d.weekStart}`, items: r.items };
+      render();
+    } catch (e) { toast('Error: ' + e.message, true); t.disabled = false; }
+  },
+  'ts-dismiss': () => { S.tsSuggest = null; render(); },
+  'ts-accept': async (t) => {
+    const d = V.data, s = S.tsSuggest; if (!d || !s) return;
+    const filled = new Set(d.entries.map((e) => e.issueId + '|' + e.date));
+    const items = s.items.filter((x) => !filled.has(x.issueId + '|' + x.date)).map(({ issueId, date, hours }) => ({ issueId, date, hours }));
+    if (!items.length) { S.tsSuggest = null; render(); return; }
+    t.disabled = true;
+    try {
+      const sheet = await api.call('POST', '/api/timesheet/fill', { week: d.weekStart, items });
+      S.tsSuggest = null;
+      V.data = { ...V.data, ...sheet, pending: V.data.pending };
+      render();
+      toast(`Saved ${sheet.saved} suggestion${sheet.saved === 1 ? '' : 's'}`);
+    } catch (e) { toast('Error: ' + e.message, true); t.disabled = false; }
   },
   'hours-range': (t) => { S.hours.range = t.dataset.range; store('tl-hours-range', S.hours.range); render(); },
   'hours-by': (t) => { S.hours.by = t.dataset.by; store('tl-hours-by', S.hours.by); render(); },

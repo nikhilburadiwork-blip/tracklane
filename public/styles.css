@@ -533,3 +533,10 @@ table.conflict tbody th { color: var(--muted); font-weight: 500; width: 90px; }
 .hours-table td.hn, .hours-table td.hn a { display: flex; align-items: center; gap: 8px; color: var(--text); min-width: 0; }
 .hours-table td.hn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 900px) { .timesheet { padding: 16px; } }
+
+/* Suggested timesheet hours (TRK-38) */
+.ts-note.suggest { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); color: var(--text); }
+.ts-note.suggest svg { color: var(--accent); flex: none; }
+.ts-note.suggest .btn { flex: none; }
+.ts-cell.suggested { border-style: dashed; border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+.ts-cell.suggested::placeholder { color: var(--accent); opacity: .75; font-style: italic; }
