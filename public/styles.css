@@ -566,3 +566,24 @@ table.conflict tbody th { color: var(--muted); font-weight: 500; width: 90px; }
 .est-over-list li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 .est-over-list a { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .est-over-list .mono { color: var(--muted); margin-right: 4px; }
+
+/* ---------- workload radar (TRK-40) ---------- */
+.wk-bars { position: relative; display: inline-flex; align-items: flex-end; gap: 2px; height: 26px; width: 88px; vertical-align: middle; flex: none; }
+.wk-bars i { flex: 1; min-width: 0; border-radius: 2px 2px 0 0; background: color-mix(in srgb, var(--muted) 45%, transparent); }
+.wk-bars i.long { background: var(--danger); }
+.wk-bars b { position: absolute; left: 0; right: 0; border-top: 1px dashed color-mix(in srgb, var(--danger) 60%, transparent); pointer-events: none; }
+.watch-card { margin-bottom: 16px; }
+.watch-card .card-head, .workload-card .card-head { display: flex; align-items: center; gap: 10px; }
+.watch-sub { font-size: 12px; }
+.watch-list { display: flex; flex-direction: column; }
+.watch-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.watch-row:last-child { border-bottom: 0; }
+.watch-name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13.5px; }
+.watch-name span { color: var(--danger); font-size: 12.5px; }
+.workload-card { margin-top: 16px; }
+.workload-table td { vertical-align: middle; }
+.workload-table td.watch-flags { text-align: left; }
+.flag { display: inline-block; margin: 2px 4px 2px 0; padding: 2px 8px; border-radius: 999px; font-size: 12px; color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); white-space: nowrap; }
+.workload-table td.hn { display: table-cell; white-space: nowrap; }
+.workload-table td.hn > * { vertical-align: middle; }
+.workload-table td.hn .av { display: inline-grid; margin-right: 8px; }

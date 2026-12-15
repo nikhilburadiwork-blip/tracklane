@@ -940,6 +940,32 @@ function drawPalette() {
 function runPalette(ix) { const it = S.pal?.items[ix]; if (!it) return; closeModal(); it.run(); }
 
 // ---------- overview ----------
+// ---------- workload radar (TRK-40, admins only) ----------
+const LONG_WEEK = 45;
+/** Tiny weekly bars, one per week; weeks over the limit are drawn in the warning color. */
+function weekBars(weeks, limit = LONG_WEEK) {
+  const max = Math.max(limit + 10, ...weeks.map((w) => w.hours));
+  return `<span class="wk-bars" role="img" aria-label="${esc(weeks.map((w) => `${weekLabel(w.weekStart)}: ${fmtH(w.hours)} h`).join(', '))}">${weeks.map((w) =>
+    `<i class="${w.hours > limit ? 'long' : ''}" style="height:${w.hours ? Math.max(8, Math.round((w.hours * 100) / max)) : 0}%" data-tip="${esc(`${weekLabel(w.weekStart)}: ${fmtH(w.hours)} h`)}"></i>`).join('')}<b style="bottom:${Math.round((limit * 100) / max)}%"></b></span>`;
+}
+/** Overview: shown to admins only, and only when someone looks overworked. */
+function watchCard(watch) {
+  if (!watch?.length) return '';
+  return `<section class="card watch-card"><div class="card-head"><h2>Worth a check-in</h2><span class="muted watch-sub">Only admins see this</span><span class="spacer"></span><a class="link" href="#/hours/workload">See workload</a></div>
+    <div class="watch-list">${watch.map((p) => `<div class="watch-row">${avatar(p.memberId, 'sm')}<span class="watch-name"><b>${esc(member(p.memberId)?.name || 'Someone')}</b><span>${p.flags.map(esc).join(' · ')}</span></span>${weekBars(p.weeks)}</div>`).join('')}</div></section>`;
+}
+/** Hours page: everyone's last weeks, for admins. */
+function workloadCard(w) {
+  if (!w) return '';
+  const L = w.limits;
+  return `<section class="card workload-card" id="workload"><div class="card-head"><h2>Workload</h2><span class="muted watch-sub">Only admins see this</span></div>
+    <p class="est-sum">Flags anyone over ${L.weekHours} h a week for ${L.weeksInARow} weeks in a row, or with no leave for ${L.daysWithoutLeave} days.</p>
+    <table class="hours-table workload-table"><thead><tr><th>Person</th><th>Last ${w.weeks.length} weeks</th><th>Average week</th><th>Long weeks in a row</th><th>Last leave</th><th></th></tr></thead>
+    <tbody>${w.people.map((p) => `<tr class="${p.flags.length ? 'flagged' : ''}"><td class="hn">${avatar(p.memberId, 'xs')}<span>${esc(member(p.memberId)?.name || 'Someone')}</span></td>
+      <td>${weekBars(p.weeks, L.weekHours)}</td><td>${p.average ? fmtH(p.average) + ' h' : '<span class="muted">none</span>'}</td><td>${p.streak || '<span class="muted">0</span>'}</td>
+      <td>${p.lastLeave ? fmtDue(p.lastLeave) : '<span class="muted">never</span>'}</td>
+      <td class="watch-flags">${p.flags.map((f) => `<span class="flag">${esc(f)}</span>`).join('')}</td></tr>`).join('')}</tbody></table></section>`;
+}
 function overviewPage() {
   const o = viewData('overview', 'overview', async () => {
     const r = await api.call('GET', '/api/overview');
@@ -976,6 +1002,7 @@ function overviewPage() {
       ${stat(statusIcon('done'), 'Completed', doneWeek, 'in the last 7 days', '#/issues')}
       ${stat(I.cal, 'Overdue', overdue, overdue ? 'past their due date' : 'nothing overdue', '#/issues', true)}
     </div>
+    ${watchCard(o.watch)}
     <div class="ov-grid">
       <section class="card"><div class="card-head"><h2>Assigned to you</h2><a class="link" href="#/my-issues">View all</a></div>
         ${mine.length ? `<div class="mini-list">${mine.map((i) => issueRow(i, true)).join('')}</div>` : `<div class="empty-sm">Nothing assigned to you. Nice.</div>`}</section>
@@ -1195,8 +1222,9 @@ function hoursPage() {
   const by = S.hours.by;
   const estBy = S.hours.estBy;
   const d = viewData('hours', `hours:${from}:${to}:${by}:${estBy}`, async () => {
-    const [h, est] = await Promise.all([api.call('GET', `/api/hours?from=${from}&to=${to}&by=${by}`), api.call('GET', `/api/estimates?by=${estBy}`)]);
-    return { ...h, est };
+    const [h, est, workload] = await Promise.all([api.call('GET', `/api/hours?from=${from}&to=${to}&by=${by}`), api.call('GET', `/api/estimates?by=${estBy}`),
+      S.user?.role === 'admin' ? api.call('GET', '/api/workload') : null]);
+    return { ...h, est, workload };
   });
   const head = `
   <header class="page-head"><div class="page-head-row">${navToggle()}
@@ -1211,6 +1239,7 @@ function hoursPage() {
   </div></header>`;
   if (!d) return head + (V.error ? loadErrorHtml('the hours') : loadingHtml());
   if (d.from !== from || d.to !== to || d.by !== by || d.est?.by !== estBy) return head + loadingHtml();
+  if (parseRoute().arg === 'workload' && d.workload) setTimeout(() => { $('#workload')?.scrollIntoView({ block: 'start' }); history.replaceState(null, '', '#/hours'); }, 0);
   const name = (r) => by === 'project' ? (byId('projects', r.key)?.name || 'No project')
     : by === 'member' ? (member(r.key)?.name || 'Removed person')
     : `${S.db.meta.teamKey}-${r.number} ${r.title || ''}`;
@@ -1239,6 +1268,7 @@ function hoursPage() {
         ${barList(d.weeks.map((x) => ({ name: weekLabel(x.weekStart), icon: '', n: x.hours })), d.total, hoursUnit, fmtH)}</section>
     </div>` : `<div class="empty"><h3>No hours in this period</h3><p>Hours show up here once people log them on their timesheet.</p>${canLogTime() ? '<a class="btn primary" href="#/timesheet">Open my timesheet</a>' : ''}</div>`}
     ${estimatesCard(d.est)}
+    ${workloadCard(d.workload)}
   </div>`;
 }
 
